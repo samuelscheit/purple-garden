@@ -185,7 +185,7 @@ mod tests_x86 {
     fn enter_with(
         code: &[u8],
         vm: &mut purple_garden_runtime::Vm,
-        enter: unsafe extern "C" fn(*mut std::ffi::c_void, super::BuiltinFn),
+        enter: unsafe extern "C" fn(*mut std::ffi::c_void, purple_garden_runtime::BuiltinFn),
     ) {
         enter_in(CodeArena::new().expect("code arena"), code, vm, enter);
     }
@@ -195,7 +195,7 @@ mod tests_x86 {
         mut arena: CodeArena,
         code: &[u8],
         vm: &mut purple_garden_runtime::Vm,
-        enter: unsafe extern "C" fn(*mut std::ffi::c_void, super::BuiltinFn),
+        enter: unsafe extern "C" fn(*mut std::ffi::c_void, purple_garden_runtime::BuiltinFn),
     ) {
         let entry = arena.push(code).expect("code fits the arena");
         arena.seal().expect("seal the code arena");
@@ -221,7 +221,7 @@ mod tests_x86 {
     fn run_with<const N: usize>(
         code: &[u8],
         args: [u64; N],
-        enter: unsafe extern "C" fn(*mut std::ffi::c_void, super::BuiltinFn),
+        enter: unsafe extern "C" fn(*mut std::ffi::c_void, purple_garden_runtime::BuiltinFn),
     ) -> [u64; N] {
         run_in(CodeArena::new().expect("code arena"), code, args, enter)
     }
@@ -231,7 +231,7 @@ mod tests_x86 {
         arena: CodeArena,
         code: &[u8],
         args: [u64; N],
-        enter: unsafe extern "C" fn(*mut std::ffi::c_void, super::BuiltinFn),
+        enter: unsafe extern "C" fn(*mut std::ffi::c_void, purple_garden_runtime::BuiltinFn),
     ) -> [u64; N] {
         use purple_garden_runtime::{Value, Vm, VmConfig};
 
