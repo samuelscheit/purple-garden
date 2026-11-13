@@ -12,7 +12,82 @@ mod bc;
 /// whole-program dead function elimination, only for programs run from their entry
 pub use ir::dce_functions;
 
+/// An IR pass of [`ir`], in pipeline order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    ConstFoldConstCalls,
+    Inline,
+    ConstFold,
+    ConstFoldSyscalls,
+    ArithSimplify,
+    ImmFold,
+    BranchCmp,
+    SwitchFold,
+    RetInline,
+    SwitchLookup,
+    IndirectJump,
+    Tailcall,
+    AddrofFold,
+    LoadStoreFold,
+    Dce,
+    Facts,
+}
+
+impl Pass {
+    /// Every pass, in the order [`ir`] runs them.
+    pub const ALL: [Pass; 16] = [
+        Pass::ConstFoldConstCalls,
+        Pass::Inline,
+        Pass::ConstFold,
+        Pass::ConstFoldSyscalls,
+        Pass::ArithSimplify,
+        Pass::ImmFold,
+        Pass::BranchCmp,
+        Pass::SwitchFold,
+        Pass::RetInline,
+        Pass::SwitchLookup,
+        Pass::IndirectJump,
+        Pass::Tailcall,
+        Pass::AddrofFold,
+        Pass::LoadStoreFold,
+        Pass::Dce,
+        Pass::Facts,
+    ];
+
+    /// The pass' module name, as `NRFC/optimisation-passes.md` lists it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Pass::ConstFoldConstCalls => "const_fold_const_calls",
+            Pass::Inline => "inline",
+            Pass::ConstFold => "const_fold",
+            Pass::ConstFoldSyscalls => "const_fold_syscalls",
+            Pass::ArithSimplify => "arith_simplify",
+            Pass::ImmFold => "imm_fold",
+            Pass::BranchCmp => "branch_cmp",
+            Pass::SwitchFold => "switch_fold",
+            Pass::RetInline => "ret_inline",
+            Pass::SwitchLookup => "switch_lookup",
+            Pass::IndirectJump => "indirect_jump",
+            Pass::Tailcall => "tailcall",
+            Pass::AddrofFold => "addrof_fold",
+            Pass::LoadStoreFold => "load_store_fold",
+            Pass::Dce => "dce",
+            Pass::Facts => "facts",
+        }
+    }
+}
+
 pub fn ir<'f, F: Allocator, S: Allocator>(ir: &mut [purple_garden_ir::Func<'f, F>], scratch: &S) {
+    ir_observed(ir, scratch, |_, _| {});
+}
+
+/// [`ir`], calling `observe` with every function after each of its passes.
+pub fn ir_observed<'f, F: Allocator, S: Allocator>(
+    ir: &mut [purple_garden_ir::Func<'f, F>],
+    scratch: &S,
+    mut observe: impl FnMut(Pass, &purple_garden_ir::Func<'f, F>),
+) {
     let mut scratch = ir::Scratch::new_in(scratch);
     // must only be indexed with [ir::Func::id]
     let mut function_consts = Vec::with_capacity_in(ir.len(), scratch.alloc());
@@ -42,6 +117,7 @@ pub fn ir<'f, F: Allocator, S: Allocator>(ir: &mut [purple_garden_ir::Func<'f, F
         //
         // Since callees are defined before use, so their entries are already recorded
         ir::const_fold_const_calls(fun, &function_consts);
+        observe(Pass::ConstFoldConstCalls, fun);
 
         // Order: after const_fold_const_calls, which already replaced calls to constant functions,
         // and before const_fold, so it folds through the inlined bodies
@@ -53,39 +129,54 @@ pub fn ir<'f, F: Allocator, S: Allocator>(ir: &mut [purple_garden_ir::Func<'f, F
             },
             &mut scratch,
         );
+        observe(Pass::Inline, fun);
 
         // Order: we constant fold before imm_folding, otherwise we have fragmented half optimised
         // constant operations, we could have fully merged together at compiletime
         ir::const_fold(fun, &mut scratch);
+        observe(Pass::ConstFold, fun);
         ir::const_fold_syscalls(fun, &mut scratch);
+        observe(Pass::ConstFoldSyscalls, fun);
 
         // Order: after const_fold, for its constants, and before imm_fold, which would turn `x * 2`
         // into an immediate multiply
         ir::arith_simplify(fun, &mut scratch);
+        observe(Pass::ArithSimplify, fun);
         ir::imm_fold(fun, &mut scratch);
+        observe(Pass::ImmFold, fun);
         ir::branch_cmp(fun, &mut scratch);
+        observe(Pass::BranchCmp, fun);
         // Order: after branch_cmp, it folds the BranchCmp/BranchCmpImm chains
         // branch_cmp produces.
         ir::switch_fold(fun, &mut scratch);
+        observe(Pass::SwitchFold, fun);
 
         // Order: before indirect_jump, which would otherwise thread a jump to a
         // ret-only join into the branch and leave the join alive. Before
         // tailcall, so a Call-then-Jump-to-Ret-join pattern becomes a direct
         // Return that tailcall then picks up as Pattern A.
         ir::ret_inline(fun, &mut scratch);
+        observe(Pass::RetInline, fun);
         // Order: after ret_inline, which turns the arms' jumps to the join into returns.
         ir::switch_lookup(fun, &mut scratch);
+        observe(Pass::SwitchLookup, fun);
         ir::indirect_jump(fun);
+        observe(Pass::IndirectJump, fun);
         ir::tailcall(fun);
+        observe(Pass::Tailcall, fun);
         ir::addrof_fold(fun, &mut scratch);
+        observe(Pass::AddrofFold, fun);
         ir::load_store_fold(fun);
+        observe(Pass::LoadStoreFold, fun);
 
         // Order: dead code elimination always last, for the backends having less work (and the reg
         // allocator)
         ir::dce(fun, &mut scratch);
+        observe(Pass::Dce, fun);
 
         // Order: after every rewrite, nothing may change the IR once its facts are recorded
         ir::facts(fun, &mut scratch);
+        observe(Pass::Facts, fun);
 
         // Order: after the whole pipeline of a function, check if the return value of the function
         // it processed is constant

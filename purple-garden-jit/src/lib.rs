@@ -33,9 +33,10 @@
 )))]
 compile_error!("purple-garden-jit currently supports only Linux or macOS on x86_64 or aarch64");
 
+/// The x86-64 backend, compiled on every host: off x86-64 its code is only inspected, never run.
+pub mod x86;
 #[cfg(target_arch = "x86_64")]
-#[path = "x86/mod.rs"]
-mod arch;
+use x86 as arch;
 #[cfg(target_arch = "aarch64")]
 #[path = "aarch64/mod.rs"]
 mod arch;
@@ -43,7 +44,7 @@ pub mod mem;
 
 pub use mem::CodeArena;
 use purple_garden_ir as ir;
-use purple_garden_runtime::{BuiltinFn, Value};
+use purple_garden_runtime::Value;
 use purple_garden_shared::xralloc2;
 use std::{
     alloc::{Allocator, Global},
@@ -51,8 +52,8 @@ use std::{
     hash::RandomState,
 };
 
-/// Entry points of the functions already compiled natively, in any allocator.
-pub type Natives<A> = HashMap<ir::Id, BuiltinFn, RandomState, A>;
+/// Entry addresses of the functions already compiled natively, in any allocator.
+pub type Natives<A> = HashMap<ir::Id, usize, RandomState, A>;
 
 /// Reusable JIT codegen state, every buffer lives in the scratch allocator `S`.
 #[derive(Debug, Clone)]
@@ -87,8 +88,8 @@ impl<S: Allocator + Clone> Jit<S> {
         }
     }
 
-    /// Lower and encode `func`, returning `None` when unsupported.
-    pub fn compile_func<F: Allocator>(&mut self, func: &ir::Func<'_, F>) -> Option<()> {
+    /// Lower and encode `func`, returning why not when unsupported.
+    pub fn compile_func<F: Allocator>(&mut self, func: &ir::Func<'_, F>) -> Result<(), String> {
         self.liveness.clear();
         func.live_set_into(&mut self.liveness);
         let scratch = self.liveness.allocator().clone();
@@ -117,7 +118,7 @@ impl<S: Allocator + Clone> Jit<S> {
         strings: &[Value],
         natives: &Natives<impl Allocator>,
         at: usize,
-    ) -> Option<()> {
+    ) -> Result<(), String> {
         self.code.clear();
         let result = arch::compile_func(
             func,
@@ -130,7 +131,7 @@ impl<S: Allocator + Clone> Jit<S> {
             &mut self.regalloc,
             &mut self.scratch,
         );
-        if result.is_none() {
+        if result.is_err() {
             self.code.clear();
         }
         result
@@ -146,6 +147,12 @@ impl<S: Allocator + Clone> Jit<S> {
     #[must_use]
     pub fn tables(&self) -> &[std::ops::Range<usize>] {
         self.scratch.tables()
+    }
+
+    /// `(pos, offset)` of the first byte in [`Jit::code`] of every [`ir::Func::live_set_into`] row.
+    #[must_use]
+    pub fn rows(&self) -> &[(u32, usize)] {
+        self.scratch.rows()
     }
 }
 
@@ -1143,7 +1150,7 @@ mod tests_x86 {
 
         let code = compile_with(
             &func,
-            &HashMap::from_iter([(Id(1), inc)]),
+            &HashMap::from_iter([(Id(1), inc as usize)]),
             arena.next_entry(),
         );
         let ret = run_in(arena, &code, [5], purple_garden_runtime::enter_native);
@@ -1192,7 +1199,7 @@ mod tests_x86 {
                 span: 0,
             }),
         });
-        let natives = HashMap::from_iter([(Id(1), inc)]);
+        let natives = HashMap::from_iter([(Id(1), inc as usize)]);
         let code = compile_with(&func, &natives, arena.next_entry());
         assert!(
             !code
@@ -1236,7 +1243,7 @@ mod tests_x86 {
 
         let code = compile_with(
             &func,
-            &HashMap::from_iter([(Id(1), half)]),
+            &HashMap::from_iter([(Id(1), half as usize)]),
             arena.next_entry(),
         );
         let args = [1f64.to_bits(), 9f64.to_bits()];
@@ -1577,7 +1584,7 @@ mod tests_x86 {
 
         let code = compile_with(
             &func,
-            &HashMap::from_iter([(Id(1), half)]),
+            &HashMap::from_iter([(Id(1), half as usize)]),
             arena.next_entry(),
         );
         let ret = run_in(
@@ -1742,7 +1749,7 @@ mod tests_x86 {
             }),
         });
 
-        assert!(Jit::new().compile_func(&func).is_none());
+        assert!(Jit::new().compile_func(&func).is_err());
     }
 
     /// `fn f() Double { lhs <op> rhs }`, the operands loaded as constants.
@@ -2104,11 +2111,15 @@ mod tests_x86 {
 ))]
 mod tests_aarch64 {
     use super::Jit;
-    use purple_garden_ir::{Block, Func, Id, Terminator, ptype::Type};
+    use purple_garden_ir::{Block, Func, Id, Terminator, TypeId, ptype::Type};
 
     #[test]
     fn scaffold_falls_back_to_bytecode() {
-        let mut func = Func::new("identity", Id(0), vec![Id(0)], Some(Type::Int));
+        let param = TypeId {
+            id: Id(0),
+            ty: Type::Int,
+        };
+        let mut func = Func::new("identity", Id(0), vec![param], Some(Type::Int));
         let params = func.intern_params(vec![Id(0)]);
         func.blocks.push(Block {
             tombstone: false,
@@ -2122,7 +2133,7 @@ mod tests_aarch64 {
         });
 
         let mut jit = Jit::new();
-        assert!(jit.compile_func(&func).is_none());
+        assert!(jit.compile_func(&func).is_err());
         assert!(jit.code().is_empty());
     }
 }

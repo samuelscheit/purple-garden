@@ -166,6 +166,36 @@ Producing:
   32:	c3                   	ret
 ```
 
+### Visualizer
+
+`purple-garden-viz` is an editor next to every stage of the compiler,
+recompiled as you type:
+
+```bash
+cargo run -p purple-garden-viz -- examples/fib.garden
+```
+
+| tab       | shows                                                                          |
+| --------- | ------------------------------------------------------------------------------ |
+| IR        | the IR after any optimisation pass, diffed against the pass before it          |
+| CFG       | control flow graphs laid out like iongraph, a function's or the whole program's with its calls |
+| Registers | a lane per register and stack slot, bars spanning each value's live interval   |
+| Bytecode  | the `-D` listing                                                               |
+| x86-64    | what the x86-64 backend emits, or why a function stays bytecode; on any host   |
+| AST/Types | the `-A` and `-T`/`-TT` dumps                                                  |
+| Memory    | time and allocations of every compile phase, the `-a` table                    |
+| Output    | diagnostics and the output of running the program (`⌘R`)                       |
+
+Hovering an IR row, op, instruction, block or register highlights everything
+lowered from it, the source line included. Compiling and running happen in a
+child process, so a compiler crash or a program that never halts can't take
+the editor down. `purple-garden-viz --features screenshot` writes the window
+to `PG_VIZ_SCREENSHOT=<png>` and quits, see `purple-garden-viz/src/main.rs`
+for the other `PG_VIZ_*` switches.
+
+The data behind it comes from the `purple-garden-inspect` crate, which
+serializes to json for other frontends.
+
 ### Benchmarks
 
 > These may take a while

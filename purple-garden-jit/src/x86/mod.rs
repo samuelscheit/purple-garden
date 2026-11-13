@@ -17,28 +17,18 @@ mod encode;
 
 use std::{alloc::Allocator, collections::HashMap, ops::Range};
 
-use crate::{
-    arch::encode::Xmm,
-    xralloc2::{Class, Location, Reg as Preg, Xralloc2},
-};
+use crate::xralloc2::{Class, Location, Reg as Preg, Xralloc2};
 use encode::{
     Cond, Insn, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, Reg,
-    patch_rel32,
+    Xmm, patch_rel32,
 };
 use purple_garden_ir::{self as ir, BinOp};
-use purple_garden_runtime::{BuiltinFn, Value, string};
+use purple_garden_runtime::{Value, string};
 
-/// Bail out of [`compile_func`] (returning `None`) and, under the `trace`
-/// feature, log why. The reason is only formatted inside `trace!`, so it costs
-/// nothing when the feature is off; the whole diagnostic is trace-guarded.
+/// Bail out of [`compile_func`] with the reason the function stays bytecode.
 macro_rules! skip {
     ($func:expr, $($reason:tt)*) => {{
-        purple_garden_shared::trace!(
-            "[jit::x86] skipped {}: {}",
-            $func.name,
-            format_args!($($reason)*)
-        );
-        return None;
+        return Err(format!($($reason)*));
     }};
 }
 
@@ -89,8 +79,8 @@ const XMM_POOL_SPILLING: &[u8] = &[12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 /// The [`GPR_TEMPS`] of doubles.
 const XMM_TEMPS: [Xmm; 2] = [Xmm(14), Xmm(13)];
 
-/// Compile one IR function into x86-64 machine code, returning `None` if unsupported constructs are
-/// included
+/// Compile one IR function into x86-64 machine code, the reason it can't be compiled if it includes
+/// unsupported constructs
 pub fn compile_func<'ir, F: Allocator, S: Allocator + Clone, N: Allocator>(
     func: &ir::Func<'ir, F>,
     out: &mut Vec<u8, S>,
@@ -101,7 +91,7 @@ pub fn compile_func<'ir, F: Allocator, S: Allocator + Clone, N: Allocator>(
     at: usize,
     ra: &mut Xralloc2<S>,
     buffers: &mut Scratch<S>,
-) -> Option<()> {
+) -> Result<(), String> {
     let Some(entry) = func.blocks.iter().find(|b| !b.tombstone).map(|b| b.id) else {
         skip!(func, "empty function");
     };
@@ -223,8 +213,12 @@ pub fn compile_func<'ir, F: Allocator, S: Allocator + Clone, N: Allocator>(
         }
     }
 
+    for row in &mut buffers.rows {
+        row.1 += body_at - start;
+    }
+
     purple_garden_shared::trace!("[jit::x86] compiled {} ({} bytes)", func.name, out.len());
-    Some(())
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +266,11 @@ pub struct Scratch<S: Allocator> {
     /// Jump and lookup tables inlined into the code, as body offsets until the function is laid
     /// out, then as offsets from its first byte.
     tables: Vec<Range<usize>, S>,
+    /// `(pos, offset)` of every [`ir::Func::live_set_into`] row the body emitted code for, as body
+    /// offsets until the function is laid out, then as offsets from its first byte.
+    rows: Vec<(u32, usize), S>,
+    /// Double arithmetic is only lowered to the three-operand AVX forms.
+    avx: bool,
 }
 
 impl<S: Allocator + Clone> Scratch<S> {
@@ -279,8 +278,27 @@ impl<S: Allocator + Clone> Scratch<S> {
         &self.tables
     }
 
+    /// `(pos, offset)` of the first byte of every [`ir::Func::live_set_into`] row of the most
+    /// recently compiled function, ascending.
+    pub fn rows(&self) -> &[(u32, usize)] {
+        &self.rows
+    }
+
+    /// Lower for a cpu with or without AVX, defaults to the host's, or AVX off any x86-64 host.
+    #[must_use]
+    pub fn with_avx(mut self, avx: bool) -> Self {
+        self.avx = avx;
+        self
+    }
+
     pub fn new_in(scratch: S) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx = true;
         Self {
+            rows: Vec::new_in(scratch.clone()),
+            avx,
             body: Vec::new_in(scratch.clone()),
             block_offsets: Vec::new_in(scratch.clone()),
             patches: Vec::new_in(scratch.clone()),
@@ -302,7 +320,7 @@ impl<S: Allocator + Clone> Scratch<S> {
 #[derive(Clone, Copy)]
 enum Callee {
     /// A natively compiled function.
-    Native(BuiltinFn),
+    Native(usize),
     /// The function being compiled, whose address isn't known yet.
     This,
 }
@@ -372,14 +390,12 @@ fn arith(op: BinOp, dst: Reg, src: Reg) -> Insn {
 /// Mark the function as not compilable. [`Lowering::lower`] stops after the
 /// current instruction; until then lowering continues on placeholder
 /// registers and the output is discarded.
+/// Record the first reason the function can't be compiled, lowering stops at the next check.
 macro_rules! bail {
     ($self:expr, $($reason:tt)*) => {{
-        purple_garden_shared::trace!(
-            "[jit::x86] skipped {}: {}",
-            $self.func.name,
-            format_args!($($reason)*)
-        );
-        $self.unsupported = true;
+        if $self.unsupported.is_none() {
+            $self.unsupported = Some(format!($($reason)*));
+        }
     }};
 }
 
@@ -407,7 +423,8 @@ struct Lowering<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> {
     pos: u32,
     /// Set once a helper or native function is called; the prologue then aligns the stack.
     calls: bool,
-    unsupported: bool,
+    /// Why the function can't be compiled, the first reason found.
+    unsupported: Option<String>,
     /// Double arithmetic is only lowered to the three-operand AVX forms.
     avx: bool,
     /// `block_offsets[block_id]` is the body offset of the block's first byte,
@@ -429,6 +446,7 @@ struct Lowering<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> {
     tail_refs: &'a mut Vec<(usize, usize), S>,
     native_refs: &'a mut Vec<(usize, usize), S>,
     tables: &'a mut Vec<Range<usize>, S>,
+    rows: &'a mut Vec<(u32, usize), S>,
 }
 
 impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir, F, S, N> {
@@ -456,8 +474,11 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
             tail_refs,
             native_refs,
             tables,
+            rows,
+            avx,
         } = buffers;
         body.clear();
+        rows.clear();
         block_offsets.clear();
         block_offsets.resize(func.blocks.len(), usize::MAX);
         patches.clear();
@@ -478,8 +499,8 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
             pos: 0,
             calls: false,
             temps: [0; 2],
-            unsupported: false,
-            avx: std::arch::is_x86_feature_detected!("avx"),
+            unsupported: None,
+            avx: *avx,
             block_offsets,
             patches,
             move_pairs,
@@ -492,6 +513,7 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
             tail_refs,
             native_refs,
             tables,
+            rows,
         }
     }
 
@@ -500,16 +522,16 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
     }
 
     /// Emit the body, ending where the epilogue is appended. Returns whether
-    /// it calls helpers, `None` if the function can't be compiled.
-    fn lower(mut self) -> Option<bool> {
+    /// it calls helpers, why not if the function can't be compiled.
+    fn lower(mut self) -> Result<bool, String> {
         self.prealloc(GPR_POOL, XMM_POOL);
         // values in slots need temps to be read and written, only a function that spills pays for
         // them, with registers it was short of anyway
-        if !self.unsupported && self.ra.slots() > 0 {
+        if self.unsupported.is_none() && self.ra.slots() > 0 {
             self.prealloc(GPR_POOL_SPILLING, XMM_POOL_SPILLING);
         }
-        if self.unsupported {
-            return None;
+        if let Some(reason) = self.unsupported.take() {
+            return Err(reason);
         }
 
         // Native calls recurse on the machine stack: trap like the interpreter
@@ -574,14 +596,16 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                 continue;
             }
             self.block_offsets[block.id.0 as usize] = self.out.len();
+            self.rows.push((self.pos, self.out.len()));
             self.block = block.id;
             self.pos += 1;
 
             for instruction in &block.instructions {
                 self.temps = [0; 2];
+                self.rows.push((self.pos, self.out.len()));
                 self.instr(instruction);
-                if self.unsupported {
-                    return None;
+                if let Some(reason) = self.unsupported.take() {
+                    return Err(reason);
                 }
                 if let Some(dst) = ir::Func::def_of(instruction) {
                     self.spill(dst);
@@ -594,15 +618,19 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                 .find(|b| !b.tombstone)
                 .map(|b| b.id);
             self.temps = [0; 2];
+            self.rows.push((self.pos, self.out.len()));
             self.term(block.term.as_ref(), next);
-            if self.unsupported {
-                return None;
+            if let Some(reason) = self.unsupported.take() {
+                return Err(reason);
             }
             self.pos += 1;
         }
 
         self.patch_jumps();
-        (!self.unsupported).then_some(self.calls)
+        match self.unsupported.take() {
+            Some(reason) => Err(reason),
+            None => Ok(self.calls),
+        }
     }
 
     fn emit(&mut self, insn: Insn) {
@@ -1733,7 +1761,7 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                     }
                 }
                 self.parallel_move(moves);
-                self.jump(Cond::Always, Target::Tail(f as usize));
+                self.jump(Cond::Always, Target::Tail(f));
             }
             ir::Terminator::Switch {
                 subject,
@@ -2206,7 +2234,7 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
         match callee {
             Callee::Native(f) => {
                 self.emit(Insn::CallRel { disp: 0 });
-                self.native_refs.push((self.out.len() - 4, f as usize));
+                self.native_refs.push((self.out.len() - 4, f));
             }
             Callee::This => {
                 self.emit(Insn::CallRel { disp: 0 });
