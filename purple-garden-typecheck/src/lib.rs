@@ -340,7 +340,34 @@ impl<'a, 't, B: Arena, S: Allocator> Typechecker<'a, 't, B, S> {
                 }
                 Type::Bool
             }
-            lex::Type::LessThan | lex::Type::GreaterThan => {
+            lex::Type::Ampersand | lex::Type::Pipe => match (lhs, rhs) {
+                (Type::Bool, Type::Bool) => Type::Bool,
+                (_, _) if lhs == rhs => {
+                    return Err(Diagnostic::at_token(
+                        format!(
+                            "Unsupported type {} for {:?}, want Bool",
+                            lhs,
+                            op.t.as_str()
+                        ),
+                        op,
+                    ));
+                }
+                (_, _) => {
+                    return Err(Diagnostic::at_token(
+                        format!(
+                            "Incompatible types {} and {} for {:?}, want both sides Bool",
+                            lhs,
+                            rhs,
+                            op.t.as_str()
+                        ),
+                        op,
+                    ));
+                }
+            },
+            lex::Type::LessThan
+            | lex::Type::LessEqual
+            | lex::Type::GreaterThan
+            | lex::Type::GreaterEqual => {
                 match (lhs, rhs) {
                     (Type::Double, Type::Double) | (Type::Int, Type::Int) => {}
                     (_, _) if lhs == rhs => {
@@ -959,6 +986,35 @@ impl<'a, 't, B: Arena, S: Allocator> Typechecker<'a, 't, B, S> {
 
                 let t = field.ty;
                 self.set_known(*id, t)
+            }
+            Node::Index {
+                id,
+                src,
+                target,
+                index,
+            } => {
+                let target = self.node(*target).known();
+                let index = self.node(*index).known();
+                let (Some(target), Some(index)) = (target, index) else {
+                    return TcType::Poison;
+                };
+                let &Type::Array(element) = self.ty(target) else {
+                    let err = Diagnostic::at_token(
+                        format!("{} can not be indexed, want an Array", self.ty(target)),
+                        src,
+                    );
+                    self.report(err);
+                    return TcType::Poison;
+                };
+                if *self.ty(index) != Type::Int {
+                    let err = Diagnostic::at_token(
+                        format!("An index must be Int, got {}", self.ty(index)),
+                        src,
+                    );
+                    self.report(err);
+                    return TcType::Poison;
+                }
+                self.set_known(*id, *element)
             }
             Node::Call { id, target, args } => match self.ast.node(*target) {
                 Node::Field { target, name, .. } => self.resolve_pkg_call(*id, *target, name, args),

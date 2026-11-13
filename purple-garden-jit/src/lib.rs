@@ -165,7 +165,7 @@ mod tests_x86 {
     use super::Jit;
     use super::mem::CodeArena;
     use purple_garden_ir::{
-        BinOp, Block, Const, EMPTY_PARAMS, Func, Id, Instr, Terminator, TypeId,
+        BinOp, Block, Const, EMPTY_PARAMS, Func, Id, Instr, Terminator, TypeId, UnOp,
         ptype::{Field, Type},
     };
     use std::collections::HashMap;
@@ -752,40 +752,23 @@ mod tests_x86 {
         a + 1
     }
 
-    static SQRT: purple_garden_ir::Fn<'static> = purple_garden_ir::Fn {
-        name: "sqrt",
-        doc: "",
-        ptr: no_wrapper,
-        pure: true,
-        eval: None,
-        arg_names: &["n"],
-        args: &[Type::Double],
-        ret: Type::Double,
-        specialises: None,
-        with_slots: false,
-        intrinsic: Some(purple_garden_ir::Intrinsic::Sqrt),
-        native: None,
-    };
-
     /// `fn f(x:Double) Double { math.sqrt(x) }`: one vsqrtsd, no call, rounded like `f64::sqrt`.
     #[test]
-    fn lowers_the_sqrt_intrinsic_to_vsqrtsd() {
+    fn lowers_dsqrt_to_vsqrtsd() {
         let double = |id| TypeId {
             id: Id(id),
             ty: Type::Double,
         };
         let mut func = Func::new("f", Id(1), vec![double(0)], Some(Type::Double));
         let params = func.intern_params([Id(0)]);
-        let args = func.intern_params([Id(0)]);
         func.blocks.push(Block {
             tombstone: false,
             id: Id(0),
             params,
-            instructions: vec![Instr::Sys {
+            instructions: vec![Instr::Un {
+                op: UnOp::DSqrt,
                 dst: double(1),
-                path: "math",
-                fun: &SQRT,
-                args,
+                src: Id(0),
                 span: 0,
             }],
             term: Some(Terminator::Return {
@@ -807,6 +790,57 @@ mod tests_x86 {
         for x in [0.0, 2.0, 16.0, 1e-300, 1.7976931348623157e308, -1.0] {
             let got = run_double(code, [f64::to_bits(x)]);
             assert_eq!(got.to_bits(), x.sqrt().to_bits(), "sqrt({x})");
+        }
+    }
+
+    /// `fn f(x:Int) Double { weight(x) * (x as Double) }` with weight's table inlined: the double
+    /// lookup borrows x's register for the table address while x is still read after it.
+    #[test]
+    fn double_lookup_keeps_a_live_subject() {
+        let ty = |id, ty| TypeId { id: Id(id), ty };
+        let mut func = Func::new("f", Id(1), vec![ty(0, Type::Int)], Some(Type::Double));
+        let params = func.intern_params([Id(0)]);
+        let entries = func.intern_entries(
+            [(0, 0.5), (1, 1.5), (2, 2.5)]
+                .map(|(k, v)| (Const::Int(k), Const::Double(f64::to_bits(v)))),
+        );
+        func.blocks.push(Block {
+            tombstone: false,
+            id: Id(0),
+            params,
+            instructions: vec![
+                Instr::Lookup {
+                    dst: ty(1, Type::Double),
+                    subject: Id(0),
+                    entries,
+                    default: Const::Double(f64::to_bits(9.0)),
+                    span: 0,
+                },
+                Instr::Cast {
+                    dst: ty(2, Type::Double),
+                    from: ty(0, Type::Int),
+                    span: 0,
+                },
+                Instr::Bin {
+                    op: BinOp::DMul,
+                    dst: ty(3, Type::Double),
+                    lhs: Id(1),
+                    rhs: Id(2),
+                    span: 0,
+                },
+            ],
+            term: Some(Terminator::Return {
+                value: Some(Id(3)),
+                span: 0,
+            }),
+        });
+
+        let mut jit = Jit::new();
+        jit.compile_func(&func).expect("jit double lookup");
+        let code = jit.code();
+        for (x, want) in [(0, 0.0), (1, 1.5), (2, 5.0), (3, 27.0), (-4, -36.0)] {
+            let got = run_double(code, [x as u64]);
+            assert_eq!(got, want, "f({x})");
         }
     }
 
@@ -1470,12 +1504,13 @@ mod tests_x86 {
             tombstone: false,
             id: Id(0),
             params,
-            instructions: vec![Instr::Assert {
+            instructions: vec![Instr::Un {
+                op: UnOp::Assert(purple_garden_ir::Check::Assertion),
                 dst: TypeId {
                     id: Id(1),
                     ty: Type::Void,
                 },
-                cond: Id(0),
+                src: Id(0),
                 span: 0,
             }],
             term: Some(Terminator::Return {

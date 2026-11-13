@@ -22,8 +22,8 @@ use encode::{
     Cond, Insn, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, Reg,
     Xmm, patch_rel32,
 };
-use purple_garden_ir::{self as ir, BinOp};
-use purple_garden_runtime::{Value, string};
+use purple_garden_ir::{self as ir, BinOp, UnOp};
+use purple_garden_runtime::{BuiltinFn, Value, string};
 
 /// Bail out of [`compile_func`] with the reason the function stays bytecode.
 macro_rules! skip {
@@ -383,7 +383,11 @@ fn arith(op: BinOp, dst: Reg, src: Reg) -> Insn {
         BinOp::ISub => Insn::Sub { dst, src },
         BinOp::IMul => Insn::Imul { dst, src },
         BinOp::IAnd => Insn::And { dst, src },
-        _ => unreachable!("only IAdd, ISub, IMul and IAnd lower to two-operand arithmetic"),
+        BinOp::IOr => Insn::Or { dst, src },
+        BinOp::IXor => Insn::Xor { dst, src },
+        _ => unreachable!(
+            "only IAdd, ISub, IMul, IAnd, IOr and IXor lower to two-operand arithmetic"
+        ),
     }
 }
 
@@ -803,7 +807,15 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
             self.give_back_copies(start);
         }
         // a Void value is never read, see the Assert lowering
-        let dst = ir::Func::typed_def_of(i).filter(|_| !matches!(i, ir::Instr::Assert { .. }));
+        let dst = ir::Func::typed_def_of(i).filter(|_| {
+            !matches!(
+                i,
+                ir::Instr::Un {
+                    op: UnOp::Assert(_),
+                    ..
+                }
+            )
+        });
         if let Some(dst) = dst {
             self.alloc(dst.id, Class::from(&dst.ty), pos);
         }
@@ -1027,24 +1039,6 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                         src: Xmm(src),
                     },
                 });
-            }
-            ir::Instr::Assert { cond, .. } => {
-                let cond = self.ensure_register(*cond);
-                let cond = self.gpr(cond);
-                self.emit(Insn::Test {
-                    lhs: cond,
-                    rhs: cond,
-                });
-                let holds = encode::jump(self.out, Cond::NotZero);
-                self.call(
-                    purple_garden_runtime::jit_trap_assert as *const () as u64,
-                    &[AbiArg::Reg(VM)],
-                    None,
-                );
-                let resume = self.out.len();
-                patch_rel32(self.out, holds, holds + 4, resume).expect("short forward jump");
-                // a Void value is never read, we dont reserve a reg
-                // self.def(dst);
             }
             ir::Instr::Load {
                 dst, base, offset, ..
@@ -1304,7 +1298,7 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                 });
             }
             ir::Instr::Bin {
-                op: op @ (BinOp::DLt | BinOp::DGt),
+                op: op @ (BinOp::DLt | BinOp::DGt | BinOp::DLe | BinOp::DGe),
                 dst,
                 lhs,
                 rhs,
@@ -1319,17 +1313,20 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                 let dst = self.def(dst);
                 let dst = self.gpr(dst);
 
-                // ucomisd reports `<` like a NaN, via CF, but `>` only when
-                // ordered, so `<` is lowered as the swapped `>`: false for NaN
+                // ucomisd reports `<` like a NaN, via CF, but `>` and `>=` only when
+                // ordered, so `<` and `<=` are lowered as the swapped `>` and `>=`: false for NaN
                 // like the VM.
-                let (lhs, rhs) = if *op == BinOp::DLt {
+                let (lhs, rhs) = if matches!(op, BinOp::DLt | BinOp::DLe) {
                     (rhs, lhs)
                 } else {
                     (lhs, rhs)
                 };
                 self.emit(Insn::Ucomisd { lhs, rhs });
                 self.emit(Insn::MovImm { dst, imm: 0 });
-                self.emit(Insn::Seta { dst });
+                self.emit(match op {
+                    BinOp::DLt | BinOp::DGt => Insn::Seta { dst },
+                    _ => Insn::Setae { dst },
+                });
             }
             ir::Instr::Bin {
                 op, dst, lhs, rhs, ..
@@ -1340,7 +1337,12 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                 let rhs = self.ensure_register(*rhs);
                 let rhs = self.gpr(rhs);
                 match op {
-                    BinOp::IAdd | BinOp::ISub | BinOp::IMul | BinOp::IAnd => {
+                    BinOp::IAdd
+                    | BinOp::ISub
+                    | BinOp::IMul
+                    | BinOp::IAnd
+                    | BinOp::IOr
+                    | BinOp::IXor => {
                         let dst = self.def(dst);
                         let dst = self.gpr(dst);
 
@@ -1356,19 +1358,42 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                             self.emit(Insn::Sub { dst, src: lhs });
                             self.emit(Insn::Neg { reg: dst });
                         } else {
-                            // add, mul and and commute.
+                            // add, mul, and, or and xor commute.
                             self.emit(arith(*op, dst, lhs));
                         }
                     }
+                    // the bmi2 forms take the count from any register, mod 64 like the ir op
+                    BinOp::IShl | BinOp::IShr | BinOp::IUShr => {
+                        if !std::arch::is_x86_feature_detected!("bmi2") {
+                            bail!(self, "{op:?} needs bmi2");
+                            return;
+                        }
+                        let dst = self.def(dst);
+                        let dst = self.gpr(dst);
+                        let (src, count) = (lhs, rhs);
+                        self.emit(match op {
+                            BinOp::IShl => Insn::Shlx { dst, src, count },
+                            BinOp::IShr => Insn::Sarx { dst, src, count },
+                            _ => Insn::Shrx { dst, src, count },
+                        });
+                    }
                     // Strings are interned: equal contents share one pointer.
-                    BinOp::IEq | BinOp::BEq | BinOp::SEq | BinOp::ILt | BinOp::IGt => {
+                    BinOp::IEq
+                    | BinOp::BEq
+                    | BinOp::SEq
+                    | BinOp::ILt
+                    | BinOp::ILe
+                    | BinOp::IGt
+                    | BinOp::IGe => {
                         let dst = self.def(dst);
                         let dst = self.gpr(dst);
                         self.emit(Insn::Cmp { lhs, rhs });
                         self.emit(Insn::MovImm { dst, imm: 0 });
                         self.emit(match op {
                             BinOp::ILt => Insn::Setl { dst },
+                            BinOp::ILe => Insn::Setle { dst },
                             BinOp::IGt => Insn::Setg { dst },
+                            BinOp::IGe => Insn::Setge { dst },
                             _ => Insn::Sete { dst },
                         });
                     }
@@ -1503,10 +1528,20 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                     return;
                 };
 
+                let dies = self.liveness[subject.0 as usize].1 <= self.pos;
                 let subject = self.ensure_register(*subject);
                 let subject = self.gpr(subject);
                 let dst = self.def(dst);
-                let dst = self.gpr(dst);
+                // An int dst holds the table address until it holds the value. A double is read
+                // through rax into its xmm, the table address borrows subject's register, saved
+                // around the load unless the lookup is subject's last use.
+                let (base, value, save) = match dst {
+                    Preg::Gpr(_) => {
+                        let dst = self.gpr(dst);
+                        (dst, dst, false)
+                    }
+                    Preg::Fpr(_) => (subject, GPR_SCRATCH, !dies),
+                };
 
                 // rax = the subject's slot, everything outside the table wraps
                 // to a huge slot and takes the default.
@@ -1530,14 +1565,19 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                 });
                 let to_default = encode::jump(self.out, Cond::AboveEq);
 
-                // dst holds the table address until it holds the value.
-                self.emit(Insn::LeaRip { dst, disp: 0 });
+                if save {
+                    self.emit(Insn::Push { reg: subject });
+                }
+                self.emit(Insn::LeaRip { dst: base, disp: 0 });
                 let lea = self.out.len() - 4;
                 self.emit(Insn::LoadScaled8 {
-                    dst,
-                    base: dst,
+                    dst: value,
+                    base,
                     index: GPR_SCRATCH,
                 });
+                if save {
+                    self.emit(Insn::Pop { reg: subject });
+                }
                 let to_done = encode::jump(self.out, Cond::Always);
 
                 while !self.out.len().is_multiple_of(8) {
@@ -1558,27 +1598,20 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                 let default_at = self.out.len();
                 patch_rel32(self.out, to_default, to_default + 4, default_at)
                     .expect("default follows the table");
-                self.emit(Insn::MovAbs { dst, imm: default });
+                self.emit(Insn::MovAbs {
+                    dst: value,
+                    imm: default,
+                });
                 let done = self.out.len();
                 patch_rel32(self.out, to_done, to_done + 4, done)
                     .expect("lookup ends after the default");
-            }
-            ir::Instr::Sys {
-                dst,
-                fun:
-                    ir::Fn {
-                        intrinsic: Some(ir::Intrinsic::Sqrt),
-                        ..
-                    },
-                args,
-                ..
-            } => {
-                let src = self.func.params(*args)[0];
-                let src = self.ensure_register(src);
-                let src = self.xmm(src);
-                let dst = self.def(dst);
-                let dst = self.xmm(dst);
-                self.emit(Insn::VSqrtSd { dst, src });
+                if let Preg::Fpr(_) = dst {
+                    let dst = self.xmm(dst);
+                    self.emit(Insn::MovqToXmm {
+                        dst,
+                        src: GPR_SCRATCH,
+                    });
+                }
             }
             ir::Instr::Sys { dst, fun, args, .. } => {
                 let func = self.func;
@@ -1608,6 +1641,76 @@ impl<'a, 'ir, F: Allocator, S: Allocator + Clone, N: Allocator> Lowering<'a, 'ir
                 };
                 let func = self.func;
                 self.call_native(callee, func.params(*args), dst);
+            }
+            ir::Instr::Un { op, dst, src, .. } => {
+                let feature = match op {
+                    UnOp::Assert(_) | UnOp::INot | UnOp::DSqrt => true,
+                    UnOp::IPopcnt => std::arch::is_x86_feature_detected!("popcnt"),
+                    UnOp::ICtz => std::arch::is_x86_feature_detected!("bmi1"),
+                    UnOp::IClz => std::arch::is_x86_feature_detected!("lzcnt"),
+                };
+                if !feature {
+                    bail!(self, "{op:?} is missing its cpu feature");
+                    return;
+                }
+                let src = self.ensure_register(*src);
+                let insn = match op {
+                    UnOp::Assert(check) => {
+                        let cond = self.gpr(src);
+                        self.emit(Insn::Test {
+                            lhs: cond,
+                            rhs: cond,
+                        });
+                        let holds = encode::jump(self.out, Cond::NotZero);
+                        self.call(
+                            purple_garden_runtime::jit_trap_assert as *const () as u64,
+                            &[AbiArg::Reg(VM), AbiArg::Imm(*check as u64)],
+                            None,
+                        );
+                        let resume = self.out.len();
+                        patch_rel32(self.out, holds, holds + 4, resume)
+                            .expect("short forward jump");
+                        // a Void value is never read, we dont reserve a reg
+                        return;
+                    }
+                    UnOp::INot => {
+                        let dst = self.def(dst);
+                        let (dst, src) = (self.gpr(dst), self.gpr(src));
+                        if dst != src {
+                            self.emit(Insn::Mov { dst, src });
+                        }
+                        Insn::Not { reg: dst }
+                    }
+                    UnOp::IPopcnt => {
+                        let dst = self.def(dst);
+                        Insn::Popcnt {
+                            dst: self.gpr(dst),
+                            src: self.gpr(src),
+                        }
+                    }
+                    UnOp::ICtz => {
+                        let dst = self.def(dst);
+                        Insn::Tzcnt {
+                            dst: self.gpr(dst),
+                            src: self.gpr(src),
+                        }
+                    }
+                    UnOp::IClz => {
+                        let dst = self.def(dst);
+                        Insn::Lzcnt {
+                            dst: self.gpr(dst),
+                            src: self.gpr(src),
+                        }
+                    }
+                    UnOp::DSqrt => {
+                        let dst = self.def(dst);
+                        Insn::VSqrtSd {
+                            dst: self.xmm(dst),
+                            src: self.xmm(src),
+                        }
+                    }
+                };
+                self.emit(insn);
             }
             _ => bail!(self, "unsupported instruction {i:?}"),
         }

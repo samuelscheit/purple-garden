@@ -531,6 +531,20 @@ impl<'src, 'ast, 's, A: Arena, S: Allocator> Parser<'src, 'ast, 's, A, S> {
             match self.cur().t {
                 Type::Dot => {
                     self.advance()?;
+                    if self.cur().t == Type::BraketLeft {
+                        let src = self.cur().clone();
+                        self.advance()?;
+                        let index = self.parse_expr(0)?;
+                        self.expect(Type::BraketRight)?;
+                        let id = self.next_id();
+                        lhs = self.push_node(Node::Index {
+                            id,
+                            src,
+                            target: lhs,
+                            index,
+                        });
+                        continue;
+                    }
                     let field = self.expect_ident()?;
 
                     let id = self.next_id();
@@ -573,9 +587,14 @@ impl<'src, 'ast, 's, A: Arena, S: Allocator> Parser<'src, 'ast, 's, A, S> {
         | Type::Slash
         | Type::Percent
         | Type::DoubleEqual
+        | Type::NotEqual
         | Type::As
         | Type::LessThan
-        | Type::GreaterThan = self.cur().t
+        | Type::LessEqual
+        | Type::GreaterThan
+        | Type::GreaterEqual
+        | Type::Ampersand
+        | Type::Pipe = self.cur().t
         {
             let op = self.cur().clone();
 
@@ -619,16 +638,24 @@ impl<'src, 'ast, 's, A: Arena, S: Allocator> Parser<'src, 'ast, 's, A, S> {
     fn prefix_binding_power(op: &Type) -> u8 {
         // TODO: add !<expr>,?<expr>, the latter being the try operator
         match op {
-            Type::Plus | Type::Minus => 5,
+            Type::Plus | Type::Minus => 11,
             _ => unreachable!(),
         }
     }
 
     fn infix_binding_power(op: &Type) -> Option<(u8, u8)> {
         Some(match op {
-            Type::Plus | Type::Minus => (1, 2),
-            Type::Asteriks | Type::Slash | Type::Percent => (3, 4),
-            Type::DoubleEqual | Type::NotEqual | Type::GreaterThan | Type::LessThan => (0, 1),
+            // looser than comparisons, so `a < b & c < d` joins both results
+            Type::Pipe => (0, 1),
+            Type::Ampersand => (2, 3),
+            Type::DoubleEqual
+            | Type::NotEqual
+            | Type::GreaterThan
+            | Type::GreaterEqual
+            | Type::LessThan
+            | Type::LessEqual => (4, 5),
+            Type::Plus | Type::Minus => (6, 7),
+            Type::Asteriks | Type::Slash | Type::Percent => (8, 9),
             _ => return None,
         })
     }

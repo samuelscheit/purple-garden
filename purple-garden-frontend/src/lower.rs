@@ -18,7 +18,8 @@ use crate::{
     lex::{self, Token, Type},
 };
 use purple_garden_ir::{
-    BinOp, Block, Const, EMPTY_PARAMS, Func, Id, Instr, ParamsId, Terminator, TypeId, ptype,
+    BinOp, Block, Check, Const, EMPTY_PARAMS, Func, Id, Instr, ParamsId, Terminator, TypeId, UnOp,
+    ptype,
 };
 use purple_garden_runtime::Pkg;
 use purple_garden_std as pstd;
@@ -164,6 +165,40 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
             .push(i);
     }
 
+    /// Emits `make(dst)` for a fresh value of type `ty`, returning its id.
+    fn value(
+        &mut self,
+        ty: ptype::Type<'lower>,
+        make: impl FnOnce(TypeId<'lower>) -> Instr<'lower>,
+    ) -> Id {
+        let id = self.ctx.id_store.new_value();
+        self.emit(make(TypeId { id, ty }));
+        id
+    }
+
+    /// The field of type `ty` at `base + offset`.
+    fn field(&mut self, ty: ptype::Type<'lower>, base: Id, offset: u32, span: u32) -> Id {
+        // The offset is relative to the target record, but the access
+        // mode depends on the field's type: inline nested records are
+        // represented by an interior pointer, while scalar fields are
+        // loaded as VM values.
+        if matches!(ty, ptype::Type::Record(_)) {
+            self.value(ty, |dst| Instr::AddrOf {
+                dst,
+                base,
+                offset,
+                span,
+            })
+        } else {
+            self.value(ty, |dst| Instr::Load {
+                dst,
+                base,
+                offset,
+                span,
+            })
+        }
+    }
+
     fn new_block(&mut self) -> Id {
         self.new_block_with(2)
     }
@@ -243,6 +278,76 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
         }
         self.ctx.env = self.ctx.scopes.pop().unwrap();
         Ok(last.expect("match arm must produce value"))
+    }
+
+    /// `a & b` and `a | b`, which only evaluate b if a doesn't decide the result: a branches into
+    /// a block lowering b or one loading the decided result, both join like the arms of a match.
+    fn lower_short_circuit(
+        &mut self,
+        ast: &'lower Ast<'lower, 'lower>,
+        op: &lex::Token<'lower>,
+        lhs: NodeId,
+        rhs: NodeId,
+    ) -> Result<Option<Id>, Diagnostic> {
+        let span = op.start as u32;
+        let and = op.t == Type::Ampersand;
+        let Some(lhs) = self.lower_node(ast, lhs)? else {
+            unreachable!()
+        };
+
+        let eval_rhs = self.new_block();
+        let decided = self.new_block();
+        let join = self.new_block();
+        let values = self.bound_values();
+        let args = self.ctx.func.intern_params(values.iter().copied());
+        let (yes, no) = if and {
+            (eval_rhs, decided)
+        } else {
+            (decided, eval_rhs)
+        };
+        self.block_mut(self.ctx.block).term = Some(Terminator::Branch {
+            cond: lhs,
+            yes: (yes, args),
+            no: (no, args),
+            span,
+        });
+        let env = self.ctx.env.clone();
+        let scopes = self.ctx.scopes.clone();
+
+        self.enter_block(eval_rhs, &values, None);
+        let Some(rhs) = self.lower_node(ast, rhs)? else {
+            unreachable!()
+        };
+        let args = self.join_args(rhs);
+        self.block_mut(self.ctx.block).term = Some(Terminator::Jump {
+            id: join,
+            params: args,
+            span,
+        });
+        self.ctx.env.clone_from(&env);
+        self.ctx.scopes.clone_from(&scopes);
+
+        self.enter_block(decided, &values, None);
+        let result = self.ctx.id_store.new_value();
+        self.emit(Instr::LoadConst {
+            dst: TypeId {
+                id: result,
+                ty: ptype::Type::Bool,
+            },
+            value: if and { Const::False } else { Const::True },
+            span,
+        });
+        let args = self.join_args(result);
+        self.block_mut(self.ctx.block).term = Some(Terminator::Jump {
+            id: join,
+            params: args,
+            span,
+        });
+
+        let result = self.ctx.id_store.new_value();
+        let values = self.bound_values();
+        self.enter_block(join, &values, Some(result));
+        Ok(Some(result))
     }
 
     /// The args of an arm's jump into the join: its result, then every bound value.
@@ -361,35 +466,81 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
                     .field_offset(field_name)
                     .expect("record field was typechecked") as u32;
 
-                let field_id = self.ctx.id_store.new_value();
-                let dst = TypeId { id: field_id, ty };
-                // The offset is relative to the target record, but the access
-                // mode depends on the field's type: inline nested records are
-                // represented by an interior pointer, while scalar fields are
-                // loaded as VM values.
-                if matches!(dst.ty, ptype::Type::Record(_)) {
-                    self.emit(Instr::AddrOf {
+                Some(self.field(ty, base, offset, name.start as u32))
+            }
+            Node::Index {
+                id,
+                src,
+                target,
+                index,
+            } => {
+                use ptype::Type::{Bool, Int, Void};
+                let span = src.start as u32;
+                let base = self.lower_node(ast, *target)?.unwrap();
+                let idx = self.lower_node(ast, *index)?.unwrap();
+                let ty = self.types.get(*id).cloned().unwrap();
+
+                // the length is the array's first word, see the Array lowering
+                let len = self.value(Int, |dst| Instr::Load {
+                    dst,
+                    base,
+                    offset: 0,
+                    span,
+                });
+                let minus_one = self.value(Int, |dst| Instr::LoadConst {
+                    dst,
+                    value: Const::Int(-1),
+                    span,
+                });
+                for (op, rhs) in [(BinOp::IGt, minus_one), (BinOp::ILt, len)] {
+                    let holds = self.value(Bool, |dst| Instr::Bin {
+                        op,
                         dst,
-                        base,
-                        offset,
-                        span: name.start as u32,
+                        lhs: idx,
+                        rhs,
+                        span,
                     });
-                } else {
-                    self.emit(Instr::Load {
+                    self.value(Void, |dst| Instr::Un {
+                        op: UnOp::Assert(Check::InBounds),
                         dst,
-                        base,
-                        offset,
-                        span: name.start as u32,
+                        src: holds,
+                        span,
                     });
                 }
 
-                Some(field_id)
+                // the element is a field at a computed offset, laid out like the Array lowering
+                let word_size = std::mem::size_of::<purple_garden_runtime::Value>();
+                let header = align_up(word_size, ty.align()) as u32;
+                let stride = align_up(ty.size(), ty.align()) as i64;
+                let stride = self.value(Int, |dst| Instr::LoadConst {
+                    dst,
+                    value: Const::Int(stride),
+                    span,
+                });
+                let offset = self.value(Int, |dst| Instr::Bin {
+                    op: BinOp::IMul,
+                    dst,
+                    lhs: idx,
+                    rhs: stride,
+                    span,
+                });
+                let element = self.value(ptype::Type::Ptr, |dst| Instr::Bin {
+                    op: BinOp::IAdd,
+                    dst,
+                    lhs: base,
+                    rhs: offset,
+                    span,
+                });
+                Some(self.field(ty, element, header, span))
             }
             Node::Bin { op, lhs, rhs, id } => {
                 use BinOp::{
-                    BEq, DAdd, DDiv, DGt, DLt, DMul, DSub, IAdd, IDiv, IEq, IGt, ILt, IMod, IMul,
-                    ISub, SEq,
+                    BEq, DAdd, DDiv, DGe, DGt, DLe, DLt, DMul, DSub, IAdd, IDiv, IEq, IGe, IGt,
+                    ILe, ILt, IMod, IMul, ISub, SEq,
                 };
+                if matches!(op.t, Type::Ampersand | Type::Pipe) {
+                    return self.lower_short_circuit(ast, op, *lhs, *rhs);
+                }
                 let src_type = self.types.get(ast.value_id(*lhs)).cloned().unwrap();
                 let span = op.start as u32;
 
@@ -406,13 +557,15 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
                     ty: self.types.get(*id).cloned().unwrap(),
                 };
 
+                // `a != b` is `(a == b) == false`, its == is lowered as for `a == b`
+                let negate = op.t == Type::NotEqual;
                 let op = match src_type {
                     ptype::Type::Bool => match op.t {
-                        Type::DoubleEqual => BEq,
+                        Type::DoubleEqual | Type::NotEqual => BEq,
                         _ => unreachable!(),
                     },
                     ptype::Type::Str => match op.t {
-                        Type::DoubleEqual => SEq,
+                        Type::DoubleEqual | Type::NotEqual => SEq,
                         _ => unreachable!(),
                     },
                     ptype::Type::Int => match op.t {
@@ -421,9 +574,11 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
                         Type::Asteriks => IMul,
                         Type::Slash => IDiv,
                         Type::Percent => IMod,
-                        Type::DoubleEqual => IEq,
+                        Type::DoubleEqual | Type::NotEqual => IEq,
                         Type::LessThan => ILt,
+                        Type::LessEqual => ILe,
                         Type::GreaterThan => IGt,
+                        Type::GreaterEqual => IGe,
                         _ => unreachable!(),
                     },
                     ptype::Type::Double => match op.t {
@@ -432,17 +587,50 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
                         Type::Asteriks => DMul,
                         Type::Slash => DDiv,
                         Type::LessThan => DLt,
+                        Type::LessEqual => DLe,
                         Type::GreaterThan => DGt,
+                        Type::GreaterEqual => DGe,
                         _ => unreachable!(),
                     },
                     _ => todo!("{:#?}", src_type),
                 };
 
+                if !negate {
+                    self.emit(Instr::Bin {
+                        op,
+                        dst,
+                        lhs,
+                        rhs,
+                        span,
+                    });
+                    return Ok(Some(dst_id));
+                }
+                let eq = TypeId {
+                    id: self.ctx.id_store.new_value(),
+                    ty: ptype::Type::Bool,
+                };
+                let no = TypeId {
+                    id: self.ctx.id_store.new_value(),
+                    ty: ptype::Type::Bool,
+                };
+                let (eq_id, no_id) = (eq.id, no.id);
                 self.emit(Instr::Bin {
                     op,
-                    dst,
+                    dst: eq,
                     lhs,
                     rhs,
+                    span,
+                });
+                self.emit(Instr::LoadConst {
+                    dst: no,
+                    value: Const::False,
+                    span,
+                });
+                self.emit(Instr::Bin {
+                    op: BEq,
+                    dst,
+                    lhs: eq_id,
+                    rhs: no_id,
                     span,
                 });
 
@@ -657,15 +845,24 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
                             .expect("typechecker should have typed the call");
                         let span = name.start as u32;
                         match fun.intrinsic {
-                            Some(purple_garden_ir::Intrinsic::Assert) => {
-                                self.emit(Instr::Assert {
+                            Some(purple_garden_ir::Intrinsic::Bin(op)) => {
+                                self.emit(Instr::Bin {
+                                    op,
                                     dst,
-                                    cond: a[0],
+                                    lhs: a[0],
+                                    rhs: a[1],
                                     span,
                                 });
                             }
-                            // lowered by the jit, a call everywhere else
-                            Some(purple_garden_ir::Intrinsic::Sqrt) | None => {
+                            Some(purple_garden_ir::Intrinsic::Un(op)) => {
+                                self.emit(Instr::Un {
+                                    op,
+                                    dst,
+                                    src: a[0],
+                                    span,
+                                });
+                            }
+                            None => {
                                 let args = self.ctx.func.intern_params(a);
                                 self.emit(Instr::Sys {
                                     dst,
