@@ -5,9 +5,10 @@ use std::{collections::HashSet, path::PathBuf, rc::Rc, time::Duration};
 use gpui_kit::{
     component::{
         ActiveTheme as _, Theme, ThemeMode,
+        highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity},
         input::{
             Editor, EditorState, InputEvent, RangeDecoration, RangeDecorationCollection,
-            RangeDecorationStyle, TextDecoration, TextDecorationCollection,
+            RangeDecorationStyle, RopeExt as _,
         },
         resizable::{h_resizable, resizable_panel},
     },
@@ -183,7 +184,6 @@ pub struct Workspace {
     pub cfg: views::cfg::View,
     pub scroll: Scroll,
     hover_decoration: Option<RangeDecorationCollection>,
-    diagnostic_decoration: Option<TextDecorationCollection>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     /// Write the window to this png once compiled, then quit.
@@ -257,7 +257,6 @@ impl Workspace {
             cfg: views::cfg::View::default(),
             scroll: Scroll::default(),
             hover_decoration: None,
-            diagnostic_decoration: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             screenshot: env("PG_VIZ_SCREENSHOT").map(PathBuf::from),
@@ -503,41 +502,36 @@ impl Workspace {
         }
     }
 
-    /// Underlines the diagnostics in the editor.
+    /// Hands the diagnostics to the editor, which underlines them and shows their message on hover.
     fn publish_diagnostics(&mut self, cx: &mut Context<Self>) {
-        let len = self.source.len();
-        let color = cx.theme().danger;
-        let decorations: Vec<TextDecoration> = self
+        let source = &self.source;
+        let mut ranges: Vec<_> = self
             .diagnostics
             .iter()
-            // an error at the end of the file underlines its last character
-            .filter(|d| d.start <= len && len > 0)
             .map(|d| {
-                // a point at the end of a line underlines the character before it
-                let end = (d.start + d.len.max(1)).min(len);
-                let start = d.start.min(end.saturating_sub(1));
-                TextDecoration::new(
-                    start..end,
-                    HighlightStyle {
-                        underline: Some(UnderlineStyle {
-                            color: Some(color),
-                            thickness: px(1.),
-                            wavy: true,
-                        }),
-                        ..HighlightStyle::default()
-                    },
-                )
+                // a point, like one at the end of a line, underlines the character before it
+                let end = source.ceil_char_boundary((d.start + d.len.max(1)).min(source.len()));
+                let start = source.floor_char_boundary(d.start.min(end.saturating_sub(1)));
+                (start..end, d.message.clone())
             })
             .collect();
-        match &self.diagnostic_decoration {
-            Some(collection) => collection.set(decorations, cx),
-            None => {
-                self.diagnostic_decoration = Some(
-                    self.editor
-                        .update(cx, |e, cx| e.create_decorations_collection(decorations, cx)),
-                );
+        // the set is a sum tree over offsets, parse and type errors don't arrive in order
+        ranges.sort_by_key(|(range, _)| range.start);
+        self.editor.update(cx, |e, cx| {
+            let text = e.text().clone();
+            if let Some(set) = e.diagnostics_mut() {
+                // the set resolves positions against its own copy of the text
+                set.reset(&text);
+                set.extend(ranges.into_iter().map(|(range, message)| {
+                    EditorDiagnostic::new(
+                        text.offset_to_position(range.start)..text.offset_to_position(range.end),
+                        message,
+                    )
+                    .with_severity(DiagnosticSeverity::Error)
+                }));
             }
-        }
+            cx.notify();
+        });
     }
 
     fn run(&mut self, _: &Run, _: &mut Window, cx: &mut Context<Self>) {
