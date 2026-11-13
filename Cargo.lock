@@ -5783,6 +5783,7 @@ name = "purple-garden-inspect"
 version = "0.1.0"
 dependencies = [
  "iced-x86",
+ "ion-layout",
  "purple-garden-allocators",
  "purple-garden-bc",
  "purple-garden-frontend",
@@ -5795,6 +5796,7 @@ dependencies = [
  "purple-garden-typecheck",
  "serde",
  "serde_json",
+ "similar 3.2.1",
 ]
 
 [[package]]
@@ -5847,6 +5849,7 @@ name = "purple-garden-shared"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde",
 ]
 
 [[package]]
@@ -5876,7 +5879,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
- "ion-layout",
  "lsp-types",
  "purple-garden",
  "purple-garden-analysis",
@@ -5886,7 +5888,6 @@ dependencies = [
  "purple-garden-ir",
  "purple-garden-shared",
  "serde_json",
- "similar 3.2.1",
 ]
 
 [[package]]

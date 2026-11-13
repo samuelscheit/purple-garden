@@ -26,11 +26,12 @@ pub struct Output {
     pub timed_out: bool,
 }
 
-/// Runs this binary with `mode`, `source` on its stdin, killing it after `timeout`.
-pub fn call(mode: &str, source: &str, timeout: Duration) -> std::io::Result<Output> {
+/// Runs this binary with `mode`, `source` of the file `name` on its stdin, killing it after
+/// `timeout`.
+pub fn call(mode: &str, name: &str, source: &str, timeout: Duration) -> std::io::Result<Output> {
     let start = Instant::now();
     let mut child = Command::new(std::env::current_exe()?)
-        .arg(mode)
+        .args([mode, name])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -84,9 +85,9 @@ pub fn call(mode: &str, source: &str, timeout: Duration) -> std::io::Result<Outp
     })
 }
 
-/// [`Inspection`] of `source`, or why the inspecting child failed.
-pub fn inspect(source: &str) -> Result<Inspection, String> {
-    let out = call(INSPECT, source, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+/// [`Inspection`] of `source` of the file `name`, or why the inspecting child failed.
+pub fn inspect(name: &str, source: &str) -> Result<Inspection, String> {
+    let out = call(INSPECT, name, source, Duration::from_secs(10)).map_err(|e| e.to_string())?;
     if out.timed_out {
         return Err("the compiler did not finish within 10s and was killed".to_string());
     }
@@ -109,11 +110,18 @@ fn read_stdin() -> Vec<u8> {
     source
 }
 
+/// The file name the parent passed after the mode, diagnostics are rendered with it.
+fn name() -> String {
+    std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "untitled.garden".to_string())
+}
+
 /// The child side of [`INSPECT`].
 pub fn serve_inspect() {
     let source = read_stdin();
     let inspection =
-        purple_garden_inspect::inspect(&source, &purple_garden::config::Config::default());
+        purple_garden_inspect::inspect(&name(), &source, &purple_garden::config::Config::default());
     serde_json::to_writer(std::io::stdout().lock(), &inspection).expect("writing the inspection");
 }
 
@@ -121,13 +129,12 @@ pub fn serve_inspect() {
 pub fn serve_run() {
     let source = read_stdin();
     let program = purple_garden::Pg::new().with_stdlib().compile(&source);
-    let result = program.map_err(|d| d.render(purple_garden_inspect::FILE, &source));
+    let name = name();
+    let result = program.map_err(|d| d.render(&name, &source));
     let result = result.and_then(|mut program| {
-        program.run().map_err(|anomaly| {
-            program
-                .diagnostic(anomaly)
-                .render(purple_garden_inspect::FILE, &source)
-        })
+        program
+            .run()
+            .map_err(|anomaly| program.diagnostic(anomaly).render(&name, &source))
     });
     if let Err(rendered) = result {
         let _ = std::io::stdout().flush();

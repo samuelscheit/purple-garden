@@ -14,8 +14,6 @@ screenshot = ["gpui-kit/test-support"]
 
 [dependencies]
 gpui-kit = { version = "0.9.1", features = ["tree-sitter"] }
-# MPL-2.0, the iongraph layout (SpiderMonkey's CFG viewer) ported to Rust
-ion-layout = { git = "https://github.com/jimmyhmiller/ion-layout", rev = "c146557c3038901d8df4952b75eb6d33697e0d90" }
 anyhow = "1"
 lsp-types = "0.97.0"
 purple-garden = { path = "../purple-garden" }
@@ -26,4 +24,3 @@ purple-garden-inspect = { path = "../purple-garden-inspect" }
 purple-garden-ir = { path = "../purple-garden-ir" }
 purple-garden-shared = { path = "../purple-garden-shared" }
 serde_json = "1.0"
-similar = "3.2.1"

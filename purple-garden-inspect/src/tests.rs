@@ -3,7 +3,7 @@ use purple_garden_shared::config::Config;
 use crate::{BcLineKind, Function, Inspection, inspect};
 
 fn run(src: &str) -> Inspection {
-    inspect(src.as_bytes(), &Config::default())
+    inspect("test.garden", src.as_bytes(), &Config::default())
 }
 
 fn func<'a>(i: &'a Inspection, name: &str) -> &'a Function {
@@ -49,7 +49,7 @@ fn parse_errors_stop_after_the_frontend() {
     assert!(i.bytecode.is_empty());
     for d in &i.diagnostics {
         assert!(d.start <= src.len(), "{d:?}");
-        assert!(d.rendered.contains(crate::FILE), "{}", d.rendered);
+        assert!(d.rendered.starts_with("test.garden:"), "{}", d.rendered);
     }
 }
 
@@ -134,7 +134,7 @@ fn without_opt_only_the_lowered_ir_is_recorded() {
         opt: 0,
         ..Config::default()
     };
-    let i = inspect(FIB.as_bytes(), &config);
+    let i = inspect("test.garden", FIB.as_bytes(), &config);
     for f in &i.functions {
         assert_eq!(f.snapshots.len(), 1, "{}", f.name);
     }
@@ -354,7 +354,7 @@ fn every_example_inspects() {
             continue;
         }
         let src = std::fs::read(&path).unwrap();
-        let i = inspect(&src, &Config::default());
+        let i = inspect("test.garden", &src, &Config::default());
         assert!(
             i.diagnostics.is_empty(),
             "{}: {:#?}",

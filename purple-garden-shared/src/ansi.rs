@@ -7,6 +7,7 @@ use std::{io::IsTerminal, ops::Range};
 pub type Highlights = Vec<(Range<usize>, Class)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Class {
     /// pc / addresses
     Addr,
@@ -35,6 +36,22 @@ pub enum Class {
 }
 
 impl Class {
+    /// Every class, in declaration order: `Class::ALL[class as usize] == class`.
+    pub const ALL: [Class; 12] = [
+        Class::Addr,
+        Class::Mnem,
+        Class::Flow,
+        Class::Reg,
+        Class::Imm,
+        Class::Label,
+        Class::Comment,
+        Class::Func,
+        Class::Block,
+        Class::Section,
+        Class::Type,
+        Class::Dead,
+    ];
+
     /// The SGR parameters of the class.
     #[must_use]
     pub const fn sgr(self) -> &'static str {
@@ -89,6 +106,13 @@ pub fn paint_highlights(on: bool, text: &str, highlights: &[(Range<usize>, Class
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_lists_every_class_at_its_discriminant() {
+        for (i, class) in Class::ALL.iter().enumerate() {
+            assert_eq!(*class as usize, i);
+        }
+    }
 
     #[test]
     fn paint_highlights_keeps_unhighlighted_text() {

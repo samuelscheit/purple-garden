@@ -8,40 +8,12 @@ pub mod memory;
 pub mod output;
 pub mod registers;
 
-use std::{collections::HashSet, ops::Range, rc::Rc};
+use std::{collections::HashSet, rc::Rc};
 
 use gpui_kit::{component::ActiveTheme as _, prelude::FluentBuilder as _, *};
-use purple_garden_shared::ansi::Class;
+pub use purple_garden_inspect::view::listing::{Line, RowRef, Tone};
 
 use crate::{app::Workspace, highlight::styled};
-
-/// How a [`Line`] stands out from the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Tone {
-    #[default]
-    Normal,
-    /// A function or block label.
-    Label,
-    /// Added by the pass shown.
-    Added,
-    /// Removed by the pass shown.
-    Removed,
-    /// Inlined data, frames and other lines nothing maps to.
-    Muted,
-}
-
-/// A liveness row of a function: the function's id and the row.
-pub type RowRef = (u32, u32);
-
-#[derive(Debug, Clone, Default)]
-pub struct Line {
-    pub gutter: SharedString,
-    pub text: SharedString,
-    pub highlights: Vec<(Range<usize>, Class)>,
-    /// The liveness row the line maps to.
-    pub row: Option<RowRef>,
-    pub tone: Tone,
-}
 
 /// Which lines are linked to the editor's cursor and the hovered row.
 #[derive(Debug, Clone, Default)]

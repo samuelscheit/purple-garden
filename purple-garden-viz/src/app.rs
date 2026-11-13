@@ -26,7 +26,9 @@ use crate::{
 
 actions!(
     purple_garden_viz,
-    [Save, Open, Run, NextPass, PrevPass, NextTab, PrevTab, Quit]
+    [
+        Save, Open, Run, Export, NextPass, PrevPass, NextTab, PrevTab, Quit
+    ]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -34,6 +36,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-s", Save, None),
         KeyBinding::new("cmd-o", Open, None),
         KeyBinding::new("cmd-r", Run, None),
+        KeyBinding::new("cmd-e", Export, None),
         KeyBinding::new("cmd-alt-right", NextPass, None),
         KeyBinding::new("cmd-alt-left", PrevPass, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -188,6 +191,8 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
     /// Write the window to this png once compiled, then quit.
     screenshot: Option<PathBuf>,
+    /// Where the last html report went, or why it didn't.
+    exported: Option<Result<PathBuf, String>>,
     window: AnyWindowHandle,
 }
 
@@ -260,6 +265,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             screenshot: env("PG_VIZ_SCREENSHOT").map(PathBuf::from),
+            exported: None,
             window: window.window_handle(),
         };
         ws.compile(cx);
@@ -432,13 +438,14 @@ impl Workspace {
         self.generation += 1;
         let generation = self.generation;
         let source = self.source.clone();
+        let name = self.file_name();
         self.compiling = true;
         self.compile_task = Some(cx.spawn(async move |ws, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
             let result = cx
-                .background_spawn(async move { process::inspect(&source) })
+                .background_spawn(async move { process::inspect(&name, &source) })
                 .await;
             let _ = ws.update(cx, |ws, cx| {
                 if ws.generation == generation {
@@ -536,12 +543,13 @@ impl Workspace {
 
     fn run(&mut self, _: &Run, _: &mut Window, cx: &mut Context<Self>) {
         let source = self.source.clone();
+        let name = self.file_name();
         self.running = true;
         self.tab = Tab::Output;
         self.run_task = Some(cx.spawn(async move |ws, cx| {
             let out = cx
                 .background_spawn(async move {
-                    process::call(process::RUN, &source, Duration::from_secs(10))
+                    process::call(process::RUN, &name, &source, Duration::from_secs(10))
                 })
                 .await;
             let _ = ws.update(cx, |ws, cx| {
@@ -616,16 +624,19 @@ impl Workspace {
         .detach();
     }
 
-    fn title(&self) -> String {
-        let name = self
-            .path
+    /// The name of the file being edited, diagnostics and reports are rendered with it.
+    pub fn file_name(&self) -> String {
+        self.path
             .as_ref()
             .and_then(|p| p.file_name())
             .map_or("untitled.garden".to_string(), |n| {
                 n.to_string_lossy().into_owned()
-            });
+            })
+    }
+
+    fn title(&self) -> String {
         let dirty = if self.source != self.saved { " *" } else { "" };
-        format!("{name}{dirty}")
+        format!("{}{dirty}", self.file_name())
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -677,17 +688,65 @@ impl Workspace {
                     ),
             )
             .child(
-                ui::button(
-                    "run",
-                    if self.running {
-                        "running…"
-                    } else {
-                        "run  ⌘R"
-                    },
-                    cx,
-                )
-                .on_click(cx.listener(|ws, _, window, cx| ws.run(&Run, window, cx))),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        ui::button("export", "export html  ⌘E", cx).on_click(
+                            cx.listener(|ws, _, window, cx| ws.export(&Export, window, cx)),
+                        ),
+                    )
+                    .child(
+                        ui::button(
+                            "run",
+                            if self.running {
+                                "running…"
+                            } else {
+                                "run  ⌘R"
+                            },
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, window, cx| ws.run(&Run, window, cx))),
+                    ),
             )
+    }
+
+    /// Writes a self-contained html report of the source as it is now, see
+    /// [`purple_garden_inspect::report`].
+    fn export(&mut self, _: &Export, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.file_name();
+        let source = self.source.clone();
+        let dir = self
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let suggested = std::path::Path::new(&name)
+            .with_extension("html")
+            .to_string_lossy()
+            .into_owned();
+        let path = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn_in(window, async move |ws, cx| {
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            // compiled anew, the shown inspection may be the last good one of an older source
+            let written = cx
+                .background_spawn(async move {
+                    let inspection = process::inspect(&name, &source)?;
+                    let html = purple_garden_inspect::report::html(&name, &source, &inspection);
+                    std::fs::write(&path, html)
+                        .map(|()| path)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = ws.update(cx, |ws, cx| {
+                ws.exported = Some(written);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_functions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -762,6 +821,11 @@ impl Workspace {
         let line = self.lines.line_of(cursor);
         let column = cursor - self.lines.range(line, self.source.len()).start;
         let mut parts = vec![format!("{}:{}", line + 1, column + 1)];
+        match &self.exported {
+            Some(Ok(path)) => parts.push(format!("exported {}", path.display())),
+            Some(Err(e)) => parts.push(format!("export failed: {e}")),
+            None => {}
+        }
         if self.tab.per_function() {
             if self.all {
                 parts.push(format!("all {} functions", self.inspection.functions.len()));
@@ -826,6 +890,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::run))
+            .on_action(cx.listener(Self::export))
             .on_action(cx.listener(|ws, _: &NextPass, _, cx| ws.step_pass(1, cx)))
             .on_action(cx.listener(|ws, _: &PrevPass, _, cx| ws.step_pass(-1, cx)))
             .on_action(cx.listener(|ws, _: &NextTab, _, cx| ws.step_tab(1, cx)))

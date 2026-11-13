@@ -193,8 +193,25 @@ the editor down. `purple-garden-viz --features screenshot` writes the window
 to `PG_VIZ_SCREENSHOT=<png>` and quits, see `purple-garden-viz/src/main.rs`
 for the other `PG_VIZ_*` switches.
 
-The data behind it comes from the `purple-garden-inspect` crate, which
-serializes to json for other frontends.
+#### Reports
+
+The same views as a single self-contained html file, no server or network
+needed, to attach to a pull request or issue:
+
+```bash
+cargo run -p purple-garden-inspect -- examples/fib.garden -o fib.html
+# the data behind it instead
+cargo run -p purple-garden-inspect -- examples/fib.garden --json -o fib.json
+```
+
+In the visualizer `⌘E` exports the open file. The url's fragment holds what a
+report shows, so a link like `fib.html#tab=cfg&f=1&pass=6&row=1:17` opens the
+CFG of `f1` after the 7th pass with row 17 highlighted. `[` and `]` step
+through the passes, `1` to `9` pick a tab.
+
+Both are drawn from the `purple-garden-inspect` crate: it records every
+compiler stage and computes what the views show (IR diffs, CFG layouts,
+register lanes), so the visualizer and the reports agree.
 
 ### Benchmarks
 

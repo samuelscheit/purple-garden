@@ -3,6 +3,8 @@
 //! allocation and the x86-64 machine code. The program itself isn't run.
 
 pub mod model;
+pub mod report;
+pub mod view;
 mod x86;
 
 use std::{
@@ -22,17 +24,21 @@ use purple_garden_typecheck::Typechecker;
 
 pub use model::*;
 
-/// The name diagnostics render the source as.
-pub const FILE: &str = "<editor>";
-
-/// Inspect compiling `source` with `config`, `config.no_jit` is ignored: functions are lowered to
+/// Inspect compiling `source`, read from `file`, with `config`. `config.no_jit` is ignored: functions are lowered to
 /// bytecode and compiled by the x86-64 backend separately, on any host.
 #[must_use]
-pub fn inspect(source: &[u8], config: &Config) -> Inspection {
+pub fn inspect(file: &str, source: &[u8], config: &Config) -> Inspection {
     let phases = Phases::<MetricAlloc<PageAlloc>>::default();
     let mut timings = Timings::default();
     let mut out = Inspection::default();
-    pipeline(source, config, phases.each_ref(), &mut timings, &mut out);
+    pipeline(
+        file,
+        source,
+        config,
+        phases.each_ref(),
+        &mut timings,
+        &mut out,
+    );
     out.phases = phases
         .metrics()
         .into_iter()
@@ -67,16 +73,21 @@ impl Timings {
     }
 }
 
-fn diagnostic(d: &purple_garden_frontend::diagnostic::Diagnostic, source: &[u8]) -> Diagnostic {
+fn diagnostic(
+    d: &purple_garden_frontend::diagnostic::Diagnostic,
+    file: &str,
+    source: &[u8],
+) -> Diagnostic {
     Diagnostic {
         start: d.primary.span.start,
         len: d.primary.span.len,
         message: d.message.clone(),
-        rendered: d.render(FILE, source),
+        rendered: d.render(file, source),
     }
 }
 
 fn pipeline(
+    file: &str,
     source: &[u8],
     config: &Config,
     allocs: Phases<&MetricAlloc<PageAlloc>>,
@@ -89,8 +100,12 @@ fn pipeline(
         Parser::new(Lexer::new(source), &arena, &scratch).parse_collect()
     });
     scratch.reset();
-    out.diagnostics
-        .extend(parse.diagnostics.iter().map(|d| diagnostic(d, source)));
+    out.diagnostics.extend(
+        parse
+            .diagnostics
+            .iter()
+            .map(|d| diagnostic(d, file, source)),
+    );
     let Some(ast) = parse.ast else {
         return;
     };
@@ -106,8 +121,12 @@ fn pipeline(
     scratch.reset();
     out.types = typecheck.render_summary(&ast);
     out.typed_ast = typecheck.render_nodes(&ast);
-    out.diagnostics
-        .extend(typecheck.diagnostics.iter().map(|d| diagnostic(d, source)));
+    out.diagnostics.extend(
+        typecheck
+            .diagnostics
+            .iter()
+            .map(|d| diagnostic(d, file, source)),
+    );
     if !out.diagnostics.is_empty() {
         return;
     }
@@ -122,7 +141,7 @@ fn pipeline(
     let mut ir = match lowered {
         Ok(ir) => ir,
         Err(e) => {
-            out.error = Some(e.render(FILE, source));
+            out.error = Some(e.render(file, source));
             return;
         }
     };
