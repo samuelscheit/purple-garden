@@ -2,12 +2,12 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{component::ActiveTheme as _, prelude::FluentBuilder as _, *};
+use gpui_kit::{component::ActiveTheme as _, *};
 use purple_garden_inspect::{Function, IrRow};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 
 use super::{Line, Tone, listing, mono, placeholder};
-use crate::app::Workspace;
+use crate::{app::Workspace, ui};
 
 fn line(func: u32, row: &IrRow, tone: Tone) -> Line {
     let indent = "  ".repeat(row.indent as usize);
@@ -96,7 +96,7 @@ pub fn passes(
 ) -> impl IntoElement {
     let snapshots = &functions[0].snapshots;
     let theme = cx.theme();
-    let (fg, muted, active) = (theme.foreground, theme.muted_foreground, theme.list_active);
+    let (fg, muted) = (theme.foreground, theme.muted_foreground);
     div()
         .id("passes")
         .flex_none()
@@ -113,19 +113,16 @@ pub fn passes(
                 || functions
                     .iter()
                     .any(|f| f.snapshots.get(ix).is_some_and(|s| s.ir.is_some()));
-            div()
-                .id(ix)
-                .px_3()
+            ui::item(ix, ix == selected, cx)
                 .py(px(3.))
-                .flex()
                 .justify_between()
-                .cursor_pointer()
-                .when(ix == selected, |d| d.bg(active))
-                .hover(|d| d.bg(active.opacity(0.6)))
                 .text_color(if changed { fg } else { muted })
-                .when(changed, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .child(snapshot.pass.clone())
-                .child(if changed && ix > 0 { "●" } else { "" })
+                .child(
+                    div()
+                        .text_color(muted)
+                        .child(if changed && ix > 0 { "+" } else { "" }),
+                )
                 .on_click(cx.listener(move |ws, _, _, cx| ws.select_pass(ix, cx)))
         }))
 }

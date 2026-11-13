@@ -3,19 +3,11 @@
 use gpui_kit::{component::ActiveTheme as _, prelude::FluentBuilder as _, *};
 
 use super::{memory::duration, mono};
-use crate::app::Workspace;
+use crate::{app::Workspace, ui};
 
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     let theme = cx.theme();
-    let section = |title: &str| {
-        div()
-            .pt_3()
-            .pb_1()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.muted_foreground)
-            .child(title.to_uppercase())
-    };
+    let section = |title: &str| ui::heading(title.to_string(), cx);
     let pre = |text: String, color: Hsla| div().whitespace_normal().text_color(color).child(text);
     let mut body = div()
         .id("output")

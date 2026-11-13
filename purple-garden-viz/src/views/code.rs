@@ -2,12 +2,12 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{component::ActiveTheme as _, *};
+use gpui_kit::*;
 use purple_garden_inspect::{BcLine, BcLineKind, Function, Inspection};
 use purple_garden_shared::ansi::Class;
 
 use super::{Line, Tone, listing, placeholder};
-use crate::app::Workspace;
+use crate::{app::Workspace, ui};
 
 /// The bytecode of `functions`, labels included, `None` for all of it.
 #[must_use]
@@ -225,16 +225,7 @@ pub fn render_x86(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
         .size_full()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .px_3()
-                .py_1()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(note),
-        )
+        .child(ui::bar(cx).child(note))
         .child(div().flex_1().child(listing(
             "x86",
             Rc::new(x86_lines(&functions)),

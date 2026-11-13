@@ -3,11 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use gpui_kit::{component::ActiveTheme as _, prelude::FluentBuilder as _, *};
+use gpui_kit::{component::ActiveTheme as _, *};
 use purple_garden_inspect::{Function, Location};
 
 use super::{mono, placeholder};
-use crate::app::{Target, Workspace};
+use crate::{
+    app::{Target, Workspace},
+    ui,
+};
 
 /// A value's bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,33 +100,20 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
         return placeholder("No function to show", cx).into_any_element();
     }
     let target = ws.target;
+    let fg = cx.theme().foreground;
     let toggle = div()
         .flex()
-        .gap_1()
+        .h_full()
         .children([Target::Bytecode, Target::X86].map(|t| {
-            let selected = t == target;
-            div()
-                .id(t.label())
-                .px_2()
-                .py(px(2.))
-                .rounded_sm()
-                .cursor_pointer()
-                .text_xs()
-                .when(selected, |d| d.bg(cx.theme().secondary_active))
-                .hover(|d| d.bg(cx.theme().secondary_hover))
+            ui::item(t.label(), t == target, cx)
+                .h_full()
+                .text_color(fg)
                 .child(t.label())
                 .on_click(cx.listener(move |ws, _, _, cx| ws.select_target(t, cx)))
         }));
-    let header = div()
-        .flex()
-        .items_center()
+    let header = ui::bar(cx)
         .justify_between()
-        .px_3()
-        .py_1()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
+        .pr_0()
         .child("a lane per register and stack slot, a bar from a value's definition to its last use, live values on top")
         .child(toggle);
 
@@ -274,7 +264,6 @@ fn timeline(
                     .top(y + px(2.))
                     .w(width - px(2.))
                     .h(LANE - px(4.))
-                    .rounded_sm()
                     .bg(color.opacity(if hovered { 0.55 } else { 0.28 }))
                     .border_1()
                     .border_color(color.opacity(0.8))

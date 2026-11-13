@@ -37,9 +37,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
         div()
             .w(px(140.))
             .h(px(8.))
-            .rounded_sm()
             .bg(theme.muted)
-            .child(div().h_full().rounded_sm().w(px(140. * fraction)).bg(color))
+            .child(div().h_full().w(px(140. * fraction)).bg(color))
     };
     let cell = |w: f32| div().w(px(w)).flex_none();
     let header = div()

@@ -5,11 +5,11 @@
 use std::{collections::HashMap, rc::Rc};
 
 use gpui_kit::{component::ActiveTheme as _, prelude::FluentBuilder as _, *};
-use ion_layout::core::{EdgeKind, NodeSpec, layout as ion_layout};
+use ion_layout::core::{CFG as ION, Config, EdgeKind, NodeSpec, layout_with_config};
 use purple_garden_inspect::Ir;
 
 use super::{mono, placeholder};
-use crate::{app::Workspace, highlight::styled};
+use crate::{app::Workspace, highlight::styled, ui};
 
 const PAD: f32 = 8.;
 const LINE: f32 = 16.;
@@ -160,7 +160,8 @@ pub fn layout(ir: &Ir, char_width: f32) -> Layout {
     if specs.is_empty() {
         return Layout::default();
     }
-    let result = ion_layout(&specs, &edges);
+    // square corners on edges, like every other line
+    let result = layout_with_config(&specs, &edges, Config { radius: 0., ..ION });
     let point = |p: &ion_layout::IonPoint| (p.x as f32, p.y as f32);
     Layout {
         nodes: ir
@@ -380,7 +381,6 @@ pub fn render(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspac
             .top(origin.y)
             .w(px(node.size.0 * zoom))
             .h(px(node.size.1 * zoom))
-            .rounded(px(4. * zoom))
             .border_1()
             .border_color(border)
             .bg(bg)
@@ -421,35 +421,21 @@ pub fn render(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspac
     let nodes: Vec<_> = nodes.collect();
 
     let fit_layout = layout.clone();
-    let fit = div()
-        .id("zoom-fit")
-        .px_2()
-        .rounded_sm()
-        .cursor_pointer()
-        .hover(|d| d.bg(hover_bg))
-        .child("fit")
-        .on_click(cx.listener(move |ws, _, _, cx| {
-            ws.cfg.fit(&fit_layout);
-            cx.notify();
-        }));
+    let fit = ui::button("zoom-fit", "fit", cx).on_click(cx.listener(move |ws, _, _, cx| {
+        ws.cfg.fit(&fit_layout);
+        cx.notify();
+    }));
     let zoom_button = |id: &'static str, label: &'static str, factor: Option<f32>| {
-        div()
-            .id(id)
-            .px_2()
-            .rounded_sm()
-            .cursor_pointer()
-            .hover(|d| d.bg(hover_bg))
-            .child(label)
-            .on_click(cx.listener(move |ws, _, _, cx| {
-                match factor {
-                    Some(f) => ws.cfg.zoom = (ws.cfg.zoom * f).clamp(0.2, 4.),
-                    None => {
-                        ws.cfg.zoom = 1.;
-                        ws.cfg.pan = View::default().pan;
-                    }
+        ui::button(id, label, cx).on_click(cx.listener(move |ws, _, _, cx| {
+            match factor {
+                Some(f) => ws.cfg.zoom = (ws.cfg.zoom * f).clamp(0.2, 4.),
+                None => {
+                    ws.cfg.zoom = 1.;
+                    ws.cfg.pan = View::default().pan;
                 }
-                cx.notify();
-            }))
+            }
+            cx.notify();
+        }))
     };
     let toolbar = div()
         .absolute()
@@ -458,11 +444,6 @@ pub fn render(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspac
         .flex()
         .items_center()
         .gap_1()
-        .px_1()
-        .py(px(2.))
-        .rounded_md()
-        .border_1()
-        .border_color(border)
         .bg(bg)
         .text_xs()
         .text_color(muted)

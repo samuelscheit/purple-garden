@@ -14,6 +14,7 @@ mod app;
 mod editor;
 mod highlight;
 mod process;
+mod ui;
 mod views;
 
 use std::path::PathBuf;

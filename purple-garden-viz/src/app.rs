@@ -19,6 +19,7 @@ use purple_garden_inspect::{Diagnostic, Function, Inspection};
 use crate::{
     editor,
     process::{self, Output},
+    ui,
     views::{self, Links, RowRef, mono},
 };
 
@@ -629,24 +630,21 @@ impl Workspace {
             .map_or("untitled.garden".to_string(), |n| {
                 n.to_string_lossy().into_owned()
             });
-        let dirty = if self.source != self.saved {
-            " ●"
-        } else {
-            ""
-        };
+        let dirty = if self.source != self.saved { " *" } else { "" };
         format!("{name}{dirty}")
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let status = if self.compiling {
             "compiling…".to_string()
         } else if let Some(error) = &self.error {
             error.lines().next().unwrap_or("compiler error").to_string()
         } else if !self.diagnostics.is_empty() {
+            let n = self.diagnostics.len();
             format!(
-                "{} problems, showing the last good compile",
-                self.diagnostics.len()
+                "{n} error{}, showing the last good compile",
+                if n == 1 { "" } else { "s" }
             )
         } else {
             let total: u64 = self.inspection.phases.iter().map(|p| p.micros).sum();
@@ -655,20 +653,24 @@ impl Workspace {
         let bad = self.error.is_some() || !self.diagnostics.is_empty();
         div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_between()
-            .h(px(34.))
+            .h(px(32.))
             .px_3()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.title_bar)
-            .text_sm()
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_baseline()
                     .gap_3()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(self.title()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.title()),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -681,128 +683,117 @@ impl Workspace {
                     ),
             )
             .child(
-                div()
-                    .id("run")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py(px(3.))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(theme.primary)
-                    .text_color(theme.primary_foreground)
-                    .hover(|d| d.bg(theme.primary_hover))
-                    .text_xs()
-                    .child(if self.running {
-                        "Running…"
+                ui::button(
+                    "run",
+                    if self.running {
+                        "running…"
                     } else {
-                        "▶ Run  ⌘R"
-                    })
-                    .on_click(cx.listener(|ws, _, window, cx| ws.run(&Run, window, cx))),
+                        "run  ⌘R"
+                    },
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| ws.run(&Run, window, cx))),
             )
     }
 
     fn render_functions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let selected = (!self.all).then(|| self.function().map(|f| f.id)).flatten();
-        let chip = |id: SharedString, selected: bool| {
-            div()
-                .id(id)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py(px(2.))
-                .rounded_sm()
-                .cursor_pointer()
-                .when(selected, |d| d.bg(theme.secondary_active))
-                .hover(|d| d.bg(theme.secondary_hover))
-        };
-        let all = chip("all".into(), self.all)
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        let all = ui::item("all", self.all, cx)
             .child("all")
             .on_click(cx.listener(|ws, _, _, cx| ws.select_function(None, cx)));
-        div()
+        ui::bar(cx)
             .id("functions")
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
+            .gap_0()
+            .px_0()
             .overflow_x_scroll()
-            .border_b_1()
-            .border_color(theme.border)
             .font(mono(cx))
-            .text_xs()
-            .child(all)
-            .child(div().w(px(1.)).h(px(14.)).mx_1().bg(theme.border))
+            .text_color(theme.foreground)
+            .child(all.h_full())
+            .child(div().w(px(1.)).h_full().bg(border))
             .children(self.inspection.functions.iter().map(|f| {
                 let id = f.id;
-                let dot = if f.unused {
-                    theme.muted_foreground.opacity(0.4)
-                } else if f.x86.is_ok() {
-                    theme.success
-                } else {
-                    theme.warning
-                };
-                chip(format!("function-{id}").into(), selected == Some(id))
-                    .when(f.unused, |d| d.text_color(theme.muted_foreground))
-                    .child(div().size(px(6.)).rounded_full().bg(dot))
+                ui::item(format!("function-{id}"), selected == Some(id), cx)
+                    .h_full()
+                    .gap(px(6.))
+                    .when(f.unused, |d| d.text_color(muted))
+                    .child(ui::marker(f.x86.is_ok(), f.unused, cx))
                     .child(f.name.clone())
                     .on_click(cx.listener(move |ws, _, _, cx| ws.select_function(Some(id), cx)))
             }))
+            .child(
+                div()
+                    .ml_auto()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(muted)
+                    .child(ui::marker(true, false, cx))
+                    .child("x86-64")
+                    .child(ui::marker(false, false, cx).ml_2())
+                    .child("bytecode"),
+            )
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let danger = theme.danger;
         div()
             .flex()
+            .flex_none()
             .items_center()
-            .gap_1()
-            .px_2()
             .h(px(32.))
+            .px_1()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.tab_bar)
             .text_sm()
             .children(Tab::ALL.map(|tab| {
-                let selected = tab == self.tab;
-                let badge = match tab {
-                    Tab::Output if !self.diagnostics.is_empty() => {
-                        Some(self.diagnostics.len().to_string())
-                    }
+                let errors = match tab {
+                    Tab::Output if !self.diagnostics.is_empty() => Some(self.diagnostics.len()),
                     _ => None,
                 };
-                div()
-                    .id(tab.label())
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py(px(3.))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |d| {
-                        d.bg(theme.tab_active)
-                            .text_color(theme.tab_active_foreground)
-                    })
-                    .when(!selected, |d| d.text_color(theme.muted_foreground))
-                    .hover(|d| d.text_color(theme.foreground))
-                    .child(tab.label())
-                    .when_some(badge, |d, badge| {
-                        d.child(
-                            div()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(theme.danger)
-                                .text_color(theme.danger_foreground)
-                                .text_xs()
-                                .child(badge),
-                        )
+                ui::tab(tab.label(), tab.label(), tab == self.tab, cx)
+                    .when_some(errors, |d, n| {
+                        d.child(div().text_xs().text_color(danger).child(format!("({n})")))
                     })
                     .on_click(cx.listener(move |ws, _, _, cx| ws.select_tab(tab, cx)))
             }))
+    }
+
+    /// The line at the bottom: where the cursor is and what the views show.
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cursor = self.editor.read(cx).cursor();
+        let line = self.lines.line_of(cursor);
+        let column = cursor - self.lines.range(line, self.source.len()).start;
+        let mut parts = vec![format!("{}:{}", line + 1, column + 1)];
+        if self.tab.per_function() {
+            if self.all {
+                parts.push(format!("all {} functions", self.inspection.functions.len()));
+            } else if let Some(f) = self.function() {
+                parts.push(format!("f{} {}", f.id, f.name));
+            }
+            if let Some(f) = self.shown().first() {
+                let pass = self.pass(f);
+                parts.push(format!(
+                    "after {} ({}/{})",
+                    f.snapshots[pass].pass,
+                    pass + 1,
+                    f.snapshots.len()
+                ));
+            }
+            if let Some((func, row)) = self.hovered {
+                parts.push(format!("f{func} row {row}"));
+            }
+        }
+        ui::bar(cx)
+            .border_b_0()
+            .border_t_1()
+            .h(px(24.))
+            .font(mono(cx))
+            .gap_4()
+            .children(parts)
     }
 }
 
@@ -850,7 +841,7 @@ impl Render for Workspace {
             .flex_col()
             .bg(background)
             .text_color(foreground)
-            .child(self.render_toolbar(cx))
+            .child(self.render_header(cx))
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("split")
@@ -876,6 +867,7 @@ impl Render for Workspace {
                         ),
                 ),
             )
+            .child(self.render_status(cx))
     }
 }
 
@@ -898,6 +890,7 @@ pub fn follow_appearance(window: &mut Window, cx: &mut App) {
         Some(window),
         cx,
     );
+    ui::flatten_theme(cx);
     window.refresh();
 }
 
