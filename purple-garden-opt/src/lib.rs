@@ -131,6 +131,10 @@ pub fn ir_observed<'f, F: Allocator, S: Allocator>(
         );
         observe(Pass::Inline, fun);
 
+        // Order: before const_fold, so a load of a stored array length or record field folds
+        // through, e.g. away the bounds check of a literal array indexed by a constant
+        ir::load_store_fold(fun, &mut scratch);
+
         // Order: we constant fold before imm_folding, otherwise we have fragmented half optimised
         // constant operations, we could have fully merged together at compiletime
         ir::const_fold(fun, &mut scratch);
@@ -166,7 +170,9 @@ pub fn ir_observed<'f, F: Allocator, S: Allocator>(
         observe(Pass::Tailcall, fun);
         ir::addrof_fold(fun, &mut scratch);
         observe(Pass::AddrofFold, fun);
-        ir::load_store_fold(fun);
+        // Order: again after arith_simplify and addrof_fold, which turn computed element and field
+        // addresses into the base+offset the stores used
+        ir::load_store_fold(fun, &mut scratch);
         observe(Pass::LoadStoreFold, fun);
 
         // Order: dead code elimination always last, for the backends having less work (and the reg
