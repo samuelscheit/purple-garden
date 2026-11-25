@@ -198,11 +198,6 @@ ops! {
         lhs: u8,
         rhs: u8,
     },
-    BEq {
-        dst: u8,
-        lhs: u8,
-        rhs: u8,
-    },
     /// `r[dst] = r[lhs] == r[rhs]` by string content, see [`Value::str_eq`](crate::Value::str_eq).
     SEq {
         dst: u8,
@@ -397,6 +392,16 @@ ops! {
         dst: u8,
         base: u8,
         offset: u16,
+    },
+    /// `r[dst] = r[target] + 8 + r[idx] * stride`, the address of element idx. Traps with
+    /// [`crate::Anomaly::IndexOutOfBounds`] unless `0 <= r[idx] < len`, len being the array's first
+    /// word.
+    Idx {
+        dst: u8,
+        target: u8,
+        idx: u8,
+        /// distance between elements of array, so addr = arr + 8 + idx * stride
+        stride: u16,
     },
     Ret,
     /// Trap with [`crate::Anomaly::AssertionFailed`] when `cond` is false.

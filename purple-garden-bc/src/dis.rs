@@ -266,7 +266,6 @@ impl<'dis, S: std::alloc::Allocator + Clone, A: std::alloc::Allocator + Clone>
                 Op::DLe { dst, lhs, rhs } => format!("dle r{dst}, r{lhs}, r{rhs}"),
                 Op::DGe { dst, lhs, rhs } => format!("dge r{dst}, r{lhs}, r{rhs}"),
                 Op::DGt { dst, lhs, rhs } => format!("dgt r{dst}, r{lhs}, r{rhs}"),
-                Op::BEq { dst, lhs, rhs } => format!("beq r{dst}, r{lhs}, r{rhs}"),
                 Op::SEq { dst, lhs, rhs } => format!("seq r{dst}, r{lhs}, r{rhs}"),
                 Op::Mov { dst, src } => format!("mov r{dst}, r{src}"),
                 Op::LoadI { dst, value } => format!("load_imm r{dst}, #{value}"),
@@ -369,6 +368,12 @@ impl<'dis, S: std::alloc::Allocator + Clone, A: std::alloc::Allocator + Clone>
                 Op::AddrOf { dst, base, offset } => {
                     format!("addrof r{dst}, r{base}, #{offset}")
                 }
+                Op::Idx {
+                    dst,
+                    target,
+                    idx,
+                    stride,
+                } => format!("idx r{dst}, r{target}, r{idx}, #{stride}"),
                 Op::Ret => "ret".into(),
                 Op::Halt => "halt".into(),
                 Op::CastToBool { dst, src } => {

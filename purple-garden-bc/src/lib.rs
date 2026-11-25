@@ -1293,6 +1293,29 @@ impl<'cc, S: Allocator + Clone, A: Allocator + Clone> Cc<'cc, S, A> {
                     offset: u16::try_from(*offset).expect("record offset past Op::AddrOf's"),
                 });
             }
+            ir::Instr::Index {
+                dst: TypeId { id, ty },
+                base,
+                idx,
+                ..
+            } => {
+                let ptype::Type::Ptr(element) = ty else {
+                    unreachable!("Index yields a Ptr to the element, got {ty}");
+                };
+                let dst = self.def_register(*id);
+                let target = self.ensure_register(*base);
+                let idx = self.ensure_register(*idx);
+                let stride = u16::try_from(element.layout().pad_to_align().size())
+                    .ok()
+                    .filter(|&stride| stride < 1 << 11)
+                    .expect("array element past Op::Idx's 11 bit stride");
+                self.emit(Op::Idx {
+                    dst,
+                    target,
+                    idx,
+                    stride,
+                });
+            }
             ir::Instr::Alloc {
                 dst: TypeId { id, ty },
                 layout,
@@ -1497,6 +1520,11 @@ impl<'cc, S: Allocator + Clone, A: Allocator + Clone> Cc<'cc, S, A> {
                 let dst = self.def_register(dst.id);
                 let lhs = self.ensure_register(*lhs);
                 let rhs = self.ensure_register(*rhs);
+                // bools are the words 0 and 1, so comparing them as ints is the same
+                let op = match op {
+                    ir::BinOp::BEq => &ir::BinOp::IEq,
+                    op => op,
+                };
 
                 macro_rules! emit_bins {
                     ($($name:ident),*) => {
@@ -1518,7 +1546,7 @@ impl<'cc, S: Allocator + Clone, A: Allocator + Clone> Cc<'cc, S, A> {
                 self.emit(emit_bins! {
                     IAdd, ISub, IMul, IDiv, IMod, IAnd, ILt, IGt, IEq,
                     DAdd, DSub, DMul, DDiv, DLt, DGt, DLe, DGe,
-                    BEq, SEq
+                    SEq
                 });
             }
             ir::Instr::BinImm {

@@ -18,8 +18,7 @@ use crate::{
     lex::{self, Token, Type},
 };
 use purple_garden_ir::{
-    BinOp, Block, Check, Const, EMPTY_PARAMS, Func, Id, Instr, ParamsId, Terminator, TypeId, UnOp,
-    ptype,
+    BinOp, Block, Const, EMPTY_PARAMS, Func, Id, Instr, ParamsId, Terminator, TypeId, ptype,
 };
 use purple_garden_runtime::Pkg;
 use purple_garden_std as pstd;
@@ -389,14 +388,34 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
             unreachable!("node lowered into memory must produce a value");
         };
 
-        self.emit(Instr::Store {
-            src,
-            base,
-            offset,
-            span,
-        });
+        self.store_into(ty, src, base, offset, span);
 
         Ok(())
+    }
+
+    /// Store `src` at `base + offset`. A record is inline in memory, so its fields are read through
+    /// `src` and copied word by word.
+    fn store_into(&mut self, ty: &ptype::Type<'lower>, src: Id, base: Id, offset: u32, span: u32) {
+        let ptype::Type::Record(fields) = ty else {
+            debug_assert!(
+                !matches!(ty, ptype::Type::Record(_) | ptype::Type::Ptr(_)),
+                "something is inline in memory but was atempted to be stored to"
+            );
+            self.emit(Instr::Store {
+                src,
+                base,
+                offset,
+                span,
+            });
+            return;
+        };
+        for field in *fields {
+            let at = ty
+                .field_offset(field.name)
+                .expect("field of its own record") as u32;
+            let value = self.field(field.ty, src, at, span);
+            self.store_into(&field.ty, value, base, offset + at, span);
+        }
     }
 
     fn lower_node(
@@ -469,69 +488,24 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
                 Some(self.field(ty, base, offset, name.start as u32))
             }
             Node::Index {
-                id,
-                src,
-                target,
-                index,
+                src, target, index, ..
             } => {
-                use ptype::Type::{Bool, Int, Void};
                 let span = src.start as u32;
+                let ptype::Type::Array(element) =
+                    self.types.get(ast.value_id(*target)).cloned().unwrap()
+                else {
+                    unreachable!("the typechecker only lets arrays be indexed");
+                };
                 let base = self.lower_node(ast, *target)?.unwrap();
                 let idx = self.lower_node(ast, *index)?.unwrap();
-                let ty = self.types.get(*id).cloned().unwrap();
-
-                // the length is the array's first word, see the Array lowering
-                let len = self.value(Int, |dst| Instr::Load {
+                // the element is read through its address, like a record field
+                let ptr = self.value(ptype::Type::Ptr(element), |dst| Instr::Index {
                     dst,
                     base,
-                    offset: 0,
+                    idx,
                     span,
                 });
-                let minus_one = self.value(Int, |dst| Instr::LoadConst {
-                    dst,
-                    value: Const::Int(-1),
-                    span,
-                });
-                for (op, rhs) in [(BinOp::IGt, minus_one), (BinOp::ILt, len)] {
-                    let holds = self.value(Bool, |dst| Instr::Bin {
-                        op,
-                        dst,
-                        lhs: idx,
-                        rhs,
-                        span,
-                    });
-                    self.value(Void, |dst| Instr::Un {
-                        op: UnOp::Assert(Check::InBounds),
-                        dst,
-                        src: holds,
-                        span,
-                    });
-                }
-
-                // the element is a field at a computed offset, laid out like the Array lowering
-                let word_size = std::mem::size_of::<purple_garden_runtime::Value>();
-                let header = align_up(word_size, ty.align()) as u32;
-                let stride = align_up(ty.size(), ty.align()) as i64;
-                let stride = self.value(Int, |dst| Instr::LoadConst {
-                    dst,
-                    value: Const::Int(stride),
-                    span,
-                });
-                let offset = self.value(Int, |dst| Instr::Bin {
-                    op: BinOp::IMul,
-                    dst,
-                    lhs: idx,
-                    rhs: stride,
-                    span,
-                });
-                let element = self.value(ptype::Type::Ptr, |dst| Instr::Bin {
-                    op: BinOp::IAdd,
-                    dst,
-                    lhs: base,
-                    rhs: offset,
-                    span,
-                });
-                Some(self.field(ty, element, header, span))
+                Some(self.field(*element, ptr, 0, span))
             }
             Node::Bin { op, lhs, rhs, id } => {
                 use BinOp::{
@@ -1199,8 +1173,6 @@ impl<'lower, A: Allocator, S: Allocator + Clone, I: Allocator + Clone> Lower<'lo
             self.root_nodes = prev.map_or(node.0 + 1, |prev: NodeId| node.0 - prev.0);
             prev = Some(node);
             last = self.lower_node(ast, node)?;
-            // reset to the main entry point block to keep emitting nodes into the correct conext
-            self.switch_to_block(entry);
         }
 
         if last.is_some() {

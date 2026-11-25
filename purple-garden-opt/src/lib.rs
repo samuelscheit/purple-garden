@@ -131,8 +131,8 @@ pub fn ir_observed<'f, F: Allocator, S: Allocator>(
         );
         observe(Pass::Inline, fun);
 
-        // Order: before const_fold, so a load of a stored array length or record field folds
-        // through, e.g. away the bounds check of a literal array indexed by a constant
+        // Order: before const_fold, so a load of a stored record field folds through as a
+        // constant
         ir::load_store_fold(fun, &mut scratch);
 
         // Order: we constant fold before imm_folding, otherwise we have fragmented half optimised
